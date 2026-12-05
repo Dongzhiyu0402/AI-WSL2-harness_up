@@ -37,7 +37,7 @@ MAX_FILE_BYTES = 2 * 1024 * 1024
 # WB 编号 → (severity, 一句话判据)。与 docs §8.2 表格逐条对齐；WB24 会校验一致性。
 RULES = {
     "WB01": ("P0", "不存在无沙箱直接执行路径（bwrap 之外无 Command::new 出口）"),
-    "WB02": ("P0", "probe 输出 NDJSON 九条 A1–A9 全 ok + PROBE_OK（行为门禁）"),
+    "WB02": ("P0", "probe 输出 NDJSON 十条 A1–A10 全 ok + PROBE_OK（行为门禁）"),
     "WB03": ("P0", "bwrap 参数未全盘暴露根文件系统，且禁用 --unshare-all / -try"),
     "WB04": ("P0", "路径校验是组件级归一化，非字符串 starts_with"),
     "WB05": ("P0", "打开文件带 O_NOFOLLOW 或 openat2(RESOLVE_BENEATH)"),
@@ -175,7 +175,7 @@ def wb02(files, root, ctx):
     末行 {"assert":"PROBE_OK"} 或纯文本 PROBE_OK。
     源码里的 `// A1` 注释能骗过 grep，但骗不过 NDJSON —— 所以 grep 不能是唯一证据。
     """
-    expected = [f"A{i}" for i in range(1, 10)]
+    expected = [f"A{i}" for i in range(1, 11)]   # A1–A10（A10 = uid 映射双断言，架构师 2026-12-05 新增）
 
     # L1 预检（廉价，只报不判死；缺了说明探针可能没接线，给出提示）
     blob = "\n".join(read(p) for p in files)
@@ -227,7 +227,7 @@ def wb02(files, root, ctx):
     if bad:
         return Finding("WB02", "FAIL", fmt(bad, root),
                        "探针行为证据不合格 → 沙箱通道没真被堵（grep 绿不代表实际绿）")
-    msg = f"NDJSON 九条 A1–A9 全 ok + PROBE_OK（{rel(root, cands[0])}）"
+    msg = f"NDJSON 十条 A1–A10 全 ok + PROBE_OK（{rel(root, cands[0])}）"
     if l1_missing:
         msg += f"；但 L1 源码缺标记 {l1_missing}（需查探针是否被真实调用）"
     return Finding("WB02", "PASS", msg=msg)
@@ -747,7 +747,7 @@ def selftest():
         "WB26": {"README.md": '# wslbridge\n\n本产品是安全沙箱，沙箱内文件可信。\n'},  # 禁用措辞
         "WB02": {"evidence/probe.ndjson": (
             '\n'.join('{"assert":"A%d","ok":%s}' % (i, 'false' if i == 5 else 'true')
-                      for i in range(1, 10)) + '\nPROBE_OK\n')},  # A5 假 → 必须 FAIL
+                      for i in range(1, 11)) + '\nPROBE_OK\n')},  # A5 假 → 必须 FAIL
         "WB03": {"src/sandbox.rs": 'let a = ["--dev-bind", "/", "/"];'},
         "WB04": {"src/path.rs": 'if user_path.starts_with(root) { ok() }'},
         "WB06": {"src/a.rs": 'fn f(path:&str){ path.to_lowercase() }',
@@ -824,7 +824,7 @@ def selftest():
         merged["src/probe.rs"] = NOISE
         put(root, merged)
         merged["evidence/probe.ndjson"] = (
-            '\n'.join('{"assert":"A%d","ok":true}' % i for i in range(1, 10)) + '\nPROBE_OK\n')
+            '\n'.join('{"assert":"A%d","ok":true}' % i for i in range(1, 11)) + '\nPROBE_OK\n')
         merged["README.md"] = ('# wslbridge\n\n沙箱内只能看到发行版原生文件；宿主路径不进沙箱。\n'
                               '本工具**不判断被执行内容本身是否安全**。\n')
         merged["build.rs"] = ('fn main(){ if std::env::var("PROFILE").as_deref() == Ok("release")'
