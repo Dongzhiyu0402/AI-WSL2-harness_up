@@ -193,6 +193,22 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 
 `policy.denied_paths` 是 B1（§4.3）要求的"暴露面可见"，只给路径不给内容。
 
+#### M1-T0 阶段的实现范围（防止适配器作者按规格去调不存在的 op）
+
+`session.open` / `session.close` / `session.ping` 是 **M2 的交付物**，M1-T0 不实现（后端按 T0 范围只做 `hello` + `exec` + `route.resolve` + `protocol`）。这一阶段的约定：
+
+| 项 | M1-T0 行为 |
+|---|---|
+| `session.open` 等生命周期方法 | **未实现**，调用返回 `METHOD_NOT_FOUND`（-32601）。**不许返回"假成功"**——那样适配器会以为会话已建立 |
+| `net` | 固定 `isolated`，**不可配置**，并在 `hello.sandbox.net` 里**如实回报 `"isolated"`**（不是省略字段） |
+| `interop` | 固定 `off`，同样在 `hello.sandbox.interop` 里如实回报 |
+| `sandbox.level` | 沙箱还是 stub 时必须报 `"none"`，**不许报 `"full"`**（§4.7 的如实声明纪律） |
+| `hello.capabilities` | 必须如实列出**已实现**的方法集；适配器据此判断能用什么，**不许**用"规格里有"来推断 |
+
+**为什么必须写进规格而不只留在代码注释**：适配器作者读的是 `docs/04`，不是后端源码。规格里不写，他们就会按 §2.1 去调 `session.open`，拿到 `METHOD_NOT_FOUND` 后分不清是"还没实现"还是"我调错了"。
+
+**`hello.capabilities` 是唯一的权威**：M1-T0 应报 `["exec","route.resolve"]`（加已实现的机制名如 `chunked`、`openat2`），未实现的一律不列。**不要在规格里维护一份"已实现清单"** —— 那会和代码漂移，而 `capabilities` 由代码生成不会漂移。
+
 ### 2.2 `exec`
 
 ```json
@@ -436,7 +452,11 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 
 ### 2.7.1 与 `07-测试与门禁.md` §1.2 错误码的对账（我是契约唯一签发人，此处裁定）
 
-QA 提出了一套更细的 `WB-ERR`（16 个），其中 4 个与本节冲突或本节未覆盖。裁定如下：**以本节的 19 个 `data.err` 为唯一公共码名**（用户已点名要求含 `SANDBOX_UNAVAILABLE` / `BWRAP_MISSING` / `PATH_NOT_ALLOWED` / `SESSION_NOT_FOUND` / `TIMEOUT` / `INTEROP_BLOCKED` / `SPAWN_FAILED` 七个），QA 的细分全部落到 `data.reason` 枚举。这样既有稳定码名，又不丢 QA 需要的诊断粒度。
+QA 提出了一套更细的 `WB-ERR`（16 个），其中 4 个与本节冲突或本节未覆盖。裁定如下：**以本节表中的 `data.err` 为唯一公共码名**（当前 19 个），QA 的细分全部落到 `data.reason` 枚举。这样既有稳定码名，又不丢 QA 需要的诊断粒度。
+
+其中**用户点名要求的七个不可改名**：`SANDBOX_UNAVAILABLE` / `BWRAP_MISSING` / `PATH_NOT_ALLOWED` / `SESSION_NOT_FOUND` / `TIMEOUT` / `INTEROP_BLOCKED` / `SPAWN_FAILED`。这七个是硬约束，其余 12 个由本文件签发、同样只增不改不删。
+
+> **计数纪律**：码名数量**以 §2.7 的表为准，正文不维护计数**。这次出现"18 个"的错误说法，就是因为数字写在正文里而表在变。凡是要引用数量，直接写"见 §2.7 表"，不要抄一个数字——抄来的数字会在表变化后静默变成错的，而错的状态比缺一个数更糟。
 
 **`data.reason` 已扩到 35 个，仍由本文件签发**（`errors.rs` 的 `Reason` 枚举）。新增的那些不是实现者擅自加的，全部对应这几轮拍板的决策：
 
