@@ -64,6 +64,7 @@ RULES = {
     "WB26": ("P1", "文案门禁（= 架构师 W05）：禁四类安全措辞 + 必须有「不判断内容本身是否安全」"),
     "WB27": ("P0", "脚本编码门禁（= W07）：.ps1 必须带 BOM；.sh/.cmd/.bat 必须无 BOM"),
     "WB28": ("P0", "L4 引用纪律：把 L4 当提速证据必须同时给出 N 与 ext4 迁移状态"),
+    "WB29": ("P1", "状态路径：tempdir 必须带 _in；非测试代码禁 /tmp 与 /var/tmp"),
 }
 
 SEV_ORDER = {"P0": 0, "P1": 1}
@@ -743,12 +744,19 @@ _SPEED_WORDS = ("提速", "更快", "加速", "变快", "faster", "speedup", "�
 _N_RX = r"N\s*=\s*\d+|样本量\s*[:：]?\s*\d+|n\s*=\s*\d+"
 
 
-def wb28(files, root, ctx):
-    """L4 引用纪律：拿 L4 当「提速」证据时，必须同时给出 N 与「项目是否已迁进 ext4」。
+# 「否定/纠正」语境：这些词所在的句子是在**否定**提速，不是在宣称提速。
+# 2026-12-05：W05（WB26）踩过一次同样的坑 —— 把「不承诺 X」当成「承诺 X」。
+# 这里提前处理，不重复踩。
+_NEG_RX = re.compile(r"禁止|不许|不得|不再|不用|不是|并非|未|无|去掉|删|避免|"
+                     r"不宣称|不对外|改判|更正|取消|不成立|否证|NO_SPEEDUP|旧|原以为")
+_N_RX = r"N\s*=\s*\d+|样本量\s*[:：]?\s*\d+|n\s*=\s*\d+"
 
-    为什么：L4 比的是「做一件真事的耗时」，而 B_direct 跑在 Windows 原生盘、C_wsl 跑在
-    ext4 —— 不给这两个限定，读者会把「换平台」读成「换工具」，进而得出「本工具更快」。
-    这与 D24「不许扩写支持矩阵」是同一类纪律：**数字出去之前，限定条件必须同页。**
+
+def wb28(files, root, ctx):
+    """L4 引用纪律：把 L4 当「提速」证据时，必须同页给出 N 与 ext4 迁移状态。
+
+    只判**正向宣称**的行：同一行若含「禁止/不再/不是/未/否证…」等否定语，视为
+    「在否定提速」而不是「在宣称提速」，不参与判定（否则会把禁令本身判成违规）。
     """
     docs = []
 
@@ -765,26 +773,68 @@ def wb28(files, root, ctx):
     bad, checked = [], 0
     for pp in docs:
         text = read(pp)
-        if "L4" not in text:
+        if "L4" not in text and "M0/L4" not in text:
             continue
-        if not any(w in text for w in _SPEED_WORDS):
+        claims = []
+        for i, line in enumerate(text.splitlines(), 1):
+            if not any(w in line for w in _SPEED_WORDS):
+                continue
+            if _NEG_RX.search(line):
+                continue          # 否定/纠正语境，不算宣称
+            claims.append((i, line.strip()[:100]))
+        if not claims:
             continue
         checked += 1
-        has_n = bool(re.search(_N_RX, text))
-        has_ext4 = "ext4" in text.lower()
-        if not (has_n and has_ext4):
-            missing = []
-            if not has_n:
-                missing.append("样本量 N")
-            if not has_ext4:
-                missing.append("项目是否已迁进 ext4")
-            bad.append((pp, 0, "L4 提速表述缺限定：" + " + ".join(missing)))
+        missing = []
+        if not re.search(_N_RX, text):
+            missing.append("样本量 N")
+        if "ext4" not in text.lower():
+            missing.append("项目是否已迁进 ext4")
+        if missing:
+            line_no, snippet = claims[0]
+            bad.append((pp, line_no,
+                        f"L4 提速表述缺限定：{' + '.join(missing)}｜原文：{snippet}"))
     if bad:
         return Finding("WB28", "FAIL", fmt(bad, root),
                        "把 L4 当提速证据却没给限定 → 读者会把「换平台」读成「换工具」")
     if checked == 0:
-        return Finding("WB28", "SKIP", msg="文档里没有把 L4 当提速证据的表述")
+        return Finding("WB28", "SKIP", msg="文档里没有把 L4 当提速证据的正向表述")
     return Finding("WB28", "PASS", msg=f"{checked} 份文档的 L4 提速表述均带 N 与 ext4 限定")
+
+
+def wb29(files, root, ctx):
+    """状态路径门禁：跨调用要活的东西不许放 /tmp。
+
+    背景（2026-12-05 真机）：WSL 在两次调用之间终止发行版，systemd 下 /tmp 是 tmpfs →
+    夹具第一次建好、第二次就 No such file or directory。症状是「偶发找不到文件」，最难查的一类。
+
+    判据：
+      ① `tempdir()` 不带 `_in` → FAIL（它默认落 /tmp）；
+      ② 非测试代码出现 `"/tmp` 或 `"/var/tmp` 字面量 → FAIL；
+      ③ `"/run` 不判死：04 契约里 spill 就放 /run（属"允许消失"的临时物）；
+         但同一文件又出现 persist/state/survive 时 → FAIL（那是把持久物放进了易失目录）。
+    """
+    prod = [p for p in files if not is_non_product(p)]
+    if not prod:
+        return Finding("WB29", "SKIP", msg="无产品代码（测试/构建脚本不计）")
+
+    bad = []
+    for p in prod:
+        text = read(p)
+        for i, line in enumerate(text.splitlines(), 1):
+            if re.search(r"\btempdir\s*\(", line) and "tempdir_in" not in line:
+                bad.append((p, i, line.strip()[:110] + "  ← tempdir() 默认落 /tmp，要 tempdir_in(...)"))
+                continue
+            if re.search(r'"/tmp|"/var/tmp', line):
+                bad.append((p, i, line.strip()[:110] + "  ← 状态路径禁用 /tmp、/var/tmp"))
+                continue
+            if re.search(r'"/run', line) and re.search(r"persist|state|survive", text, re.I):
+                bad.append((p, i, line.strip()[:110] + "  ← 该文件同时出现 persist/state/survive，"
+                                                          "/run 是易失目录"))
+    if bad:
+        return Finding("WB29", "FAIL", fmt(bad, root),
+                       "跨调用要活的状态放进了易失目录 → 症状是「偶发找不到文件」")
+    return Finding("WB29", "PASS", msg=f"{len(prod)} 个产品文件未见 /tmp 与裸 tempdir()")
 
 
 IMPL = {"WB01": wb01, "WB02": wb02, "WB03": wb03, "WB04": wb04, "WB05": wb05,
@@ -792,7 +842,7 @@ IMPL = {"WB01": wb01, "WB02": wb02, "WB03": wb03, "WB04": wb04, "WB05": wb05,
         "WB11": wb11, "WB12": wb12, "WB13": wb13, "WB14": wb14, "WB15": wb15,
         "WB16": wb16, "WB17": wb17, "WB18": wb18, "WB19": wb19, "WB20": wb20,
         "WB21": wb21, "WB22": wb22, "WB23": wb23, "WB24": wb24,
-        "WB25": wb25, "WB26": wb26, "WB27": wb27, "WB28": wb28}
+        "WB25": wb25, "WB26": wb26, "WB27": wb27, "WB28": wb28, "WB29": wb29}
 
 
 # ── 主流程 ──────────────────────────────────────────────────────────────────
@@ -889,6 +939,7 @@ def selftest():
         "WB27": {"scripts/a.ps1": 'Write-Host "无 BOM 的中文注释"\n'},  # 缺 BOM → 必须 FAIL
         "WB27|bat_bom": {"scripts/b.bat": b"\xef\xbb\xbf@echo off\r\n"},  # bat 带 BOM → FAIL
         "WB28": {"README.md": '# x\n\nL4 实测显示本工具提速明显，快得多。\n'},  # 缺 N 与 ext4 → FAIL
+        "WB29": {"src/work.rs": 'let d = tempfile::tempdir()?; let s = "/tmp/wslbridge/x";'},
     }
     GOOD = {
         "WB01": {"src/sandbox.rs": 'fn run(){ let mut c=Command::new("bwrap"); c.env_clear();'
@@ -970,6 +1021,9 @@ def selftest():
         merged["README.md"] = ('# wslbridge\n\n沙箱内只能看到发行版原生文件；宿主路径不进沙箱。\n'
                               '本工具**不判断被执行内容本身是否安全**。\n'
                               'L4 口径示例：N=120，项目未迁进 ext4，故不宣称提速。\n')
+        merged["src/state.rs"] = ('fn d() -> io::Result<()> {'
+                                  ' let base = std::env::var("XDG_STATE_HOME")?;'
+                                  ' let _ = tempfile::tempdir_in(base)?; Ok(()) }')
         merged["scripts/ok.ps1"] = b"\xef\xbb\xbfWrite-Host \"ok\"\n"
         merged["scripts/ok.sh"] = b"#!/bin/sh\ntrue\n"
         merged["scripts/ok.bat"] = b"@echo off\r\necho ok\r\n"
@@ -978,7 +1032,7 @@ def selftest():
                              ' { panic!("release must not enable _danger_*") } }')
         put(root, {"build.rs": merged.pop("build.rs")})
         put(root, merged)
-        _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24", "WB26", "WB27", "WB28"])
+        _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24", "WB26", "WB27", "WB28", "WB29"])
         for f in fs:
             if f.status == "FAIL":
                 fails.append(f"{f.rule} 干净样本误报 — {f.msg}")
