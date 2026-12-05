@@ -1,0 +1,36 @@
+# AppArmor profile — 只给 wslbridge 自己的 bwrap 开 userns
+#
+# 背景（DECISIONS P10 / D25）：
+#   Ubuntu 23.10 起默认 kernel.apparmor_restrict_unprivileged_userns=1。
+#   非特权进程建 user namespace 会被 AppArmor 拒绝，症状是 bwrap 报
+#   "setting up uid map: Permission denied"，退出码非 0。
+#   做了多重防御的沙箱反而被系统的默认加固挡在门外——这是本项目遇到的最讽刺的一条。
+#
+# 为什么不选另外两条路：
+#   sysctl -w ...=0        → 全局降级，影响整机所有程序，等于为我们的工具削弱别人的安全
+#   setuid bwrap           → 需要 uidmap、setuid 位、可能引入更多特权路径
+#
+# 本方案：给我们自己的 bwrap 副本挂一个 flags=(unconfined) 的 profile，
+# 只授予 userns 权限，其余不限制。不影响系统 /usr/bin/bwrap 及其它程序。
+#
+# 部署：由 scripts/setup/03-apparmor-userns.sh 复制并加载。不要手工改 /usr/bin/bwrap 的属性。
+#
+# 验证（必须两条都过，缺一不可）：
+#   aa-exec -p wslbridge-bwrap -- bwrap --unshare-user --unshare-pid \
+#     --ro-bind / / --proc /proc --dev /dev sh -c 'cat /proc/self/uid_map'
+#   → 输出的第一行不能是 "0 0 4294967295"（那是恒等映射，等于没建 userns）
+#   → 必须是非恒等映射，形如 "0 1000 1"
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile wslbridge-bwrap /usr/lib/wslbridge/bwrap flags=(unconfined) {
+  userns,
+
+  # 显式声明允许的操作，便于审计。flags=(unconfined) 下不写也不拦，
+  # 但写出来是为了让下一个人一眼看出「这个 profile 只解决了 userns 一件事」。
+  network,
+  file,
+  capability,
+  mount,
+}

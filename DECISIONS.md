@@ -26,7 +26,8 @@
 |---|---|---|---|
 | D11 | Windows 侧 bridge 进程 | 不单独做常驻 bridge；由 M0-E4 实验自动判定是否需要（若实测证明 `wsl.exe` 每次转发的冷启动是主要开销，再补 bridge，届时须重新拍板） | 架构师；PM 原 P04 |
 | D12 | 沙箱内 $HOME 绑定 | **A 案**：`roots=[{$HOME, rw}]` + deny 敏感子目录。首版 deny 清单：`~/.ssh`、`~/.aws`、`~/.config/gh`、`~/.netrc`、`~/.docker/config.json`、`~/.kube`、`~/.npmrc`、`~/.gnupg`。三条前置：首次运行必须打印「哪些目录被拒」；命中 deny 必须返回明确错误码、不许静默当文件不存在；共用机器或处理生产凭据时必须改 `roots=[]` | 用户拍板；代价是未列入 deny 的凭据仍可读，此为已知残留风险 |
-| D13 | interop 默认姿态 | **默认关 + 显式 opt-out**；opt-out 时响应必须带 `degraded` 标记，且文档不得宣称「沙箱完整」。另：`\\wsl$` 反向写入不可拦（对全盘可达），因此**任何文档/文案不得写「沙箱内文件可信」**；执行跨边界写入的内容必须显式 `allow_untrusted` | 用户拍板 + QA S04 |
+| D13 | interop 默认姿态 | **默认关 + 显式 opt-out**；opt-out 时响应必须带 `degraded` 标记，且文档不得宣称「沙箱完整」。**修订（见修订记录）**：不再要求「对跨边界写入的内容默认拒执行」——产品核心用法就是「agent 写代码然后执行它」，默认拒会让第一天不可用。改为承诺边界（§7.0 保证/不保证两栏）+ 文案门禁 W05 执行 | 用户拍板 + QA S04；后经架构师论证修订 |
+| D25 | AppArmor userns 策略（原 P10，用户选定 ①） | **给我们自己的 bwrap 副本挂 `flags=(unconfined)` profile，只授予 `userns,` 权限**，不动系统 `/usr/bin/bwrap` 与其它程序。落地：`packaging/apparmor/wslbridge-bwrap` + `scripts/setup/03-apparmor-userns.sh`（幂等、装私有副本 `/usr/lib/wslbridge/bwrap`、验证必须是非恒等映射）。验证判据：`/proc/self/uid_map` 第一行**不得**为 `0 0 4294967295`（恒等映射=假绿） | 用户选 ①；否决 ②`sysctl=0`（全局降级、为我们的工具削弱别人安全）与 ③`setuid bwrap`（需 uidmap、特权面更大） |
 | D14 | 止损阈值的时点 | 阈值**不现在锁定**，但 M0 结束当天必须写进 README；M0 期间 README 只能写「收益未经测量，不对外宣称提速」。阈值在 M0 定稿后不许事后修改，要改必须附实测数据 | 用户选择；此条同时收紧 D10 |
 | D15 | 仓库 | GitHub `Dongzhiyu0402/wslbridge`，public，Apache-2.0 | 用户拍板 |
 | D16 | 错误码签发权 | 架构师是唯一签发人，共 18 个码（见 04 §2.7.1）。QA 的 16 个细分一律落 `data.reason`；`CASE_COLLISION` 不实现（后端不处理 win32 平面）；`TIMEOUT` 只表示「产不出结果」，超时改用结果字段 `timed_out` | 架构师裁定，我采纳 |
@@ -46,7 +47,7 @@
 | P02 | 是否提供一键安装脚本 | 提供 install.sh + install.ps1 / 只发二进制 | 提供（M2） | 影响试用转化，不影响技术可行性 |
 | P03 | qoder 等国内 Harness 扩展点的探明责任 | 用户提供文档与内测资格 / 我方逆向探明 | 用户提供 | 适配层矩阵对应行只能标「待探明」，M2 无法排期 |
 | P09 | 网络默认模式 | isolated + 失败时可 `net:shared` 重开（推荐）/ 默认 shared | isolated | 可在 M1 内定，不占本轮决策预算 |
-| **P10（一号风险）** | Ubuntu 24.04 默认 `kernel.apparmor_restrict_unprivileged_userns=1`，非特权 userns 可能被 AppArmor 拒绝，导致 bwrap 起不来 | ① 给 wslbridge 二进制发含 `userns,` 规则的 AppArmor profile（推荐：最小攻击面、只影响本程序）／② `sysctl -w ...=0`（全局降级、需 root、影响整机）／③ setuid bwrap（需 uidmap + setuid 位，攻击面最大） | ① | 若成立且不选，M1 的沙箱部分在这台机器上不成立，整个 D08 fail-closed 方案要回头重议 |
+| ~~P10~~ | ~~Ubuntu 24.04 AppArmor userns 限制~~ | **已定 → D25（用户选 ①）** | — | — |
 
 ## 已撤回 / 被否决（留痕，不删除）
 
@@ -61,3 +62,6 @@
 
 - 2026-12-05 初版：D01–D10 锁定。
 - 2026-12-05 Phase 1 定案：新增 D11–D21；撤回 4 条；新增待决策 P02/P03/P09。
+- 2026-12-05 风险轮：新增 D22（Rust 1.83.0）、D23（opt-out 时 K1 升为不可接受）、D24（拒绝容器替代真机）；新增 P10（AppArmor userns）。
+- 2026-12-05 用户选定 P10 方案 ① → 锁为 D25；落地 profile 与安装脚本。
+- **2026-12-05 D13 修订**：撤回「跨边界写入的可执行内容默认拒执行 + 必须显式 `allow_untrusted`」。原因：本产品的核心用法就是「agent 写代码、然后执行它」，若对「被 Windows 侧写过的文件」默认拒执行，产品第一天就不可用；对每个 `argv[0]` 做标记的成本与误报也不划算。替代方案是把承诺说死：`docs/04` §7.0 新增「保证什么 / 不保证什么」两栏，并由门禁 **W05** 在 README 与各适配器文档里 grep 禁止性表述（`沙箱内文件可信`/`沙箱内代码安全`/`已隔离不可信代码`/`安全沙箱`），且必须存在一句「不判断被执行内容本身是否安全」。S04 由 BLOCKED 改为「可判的文案门禁」。**这是承诺层的收紧，不是安全能力的放宽**——原方案并没有真的多拦住什么，它只是把风险写进了没人读的地方。

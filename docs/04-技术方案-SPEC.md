@@ -104,7 +104,7 @@
 2. 天然多租户隔离：不同 Harness 各自一条连接，互不可见。
 3. 泄漏面收敛：进程死了，bwrap 子进程因 `--die-with-parent` 一并死。
 
-**代价（必须写进用户可见文档）**：每次 Harness 启动都要付一次 `wsl.exe` 冷启动。这是本项目最大的性能不确定项，**M0 的首要测量对象**（D10）。若 M0 判定该开销不可接受 → 引入 Windows 常驻 bridge（`DECISIONS.md` P04 转为必做），bridge 与后端之间走持久连接，此时后端仍需支持"多连接"语义。
+**代价（必须写进用户可见文档）**：每次 Harness 启动都要付一次 `wsl.exe` 冷启动。这是本项目最大的性能不确定项，**M0 的首要测量对象**（D10）。D11 已定：**Windows 侧不做常驻 bridge**，由 M0 的 `Δ_net` 实测自动判定；届时若判定需要，**再回到用户面前重新拍板**（不是自动开启）。后端在设计上保留"多连接"语义，以便将来加 bridge 时不用改协议层——但 MVP 不实现 bridge。
 
 ### 1.3 传输层的物理事实（不是取舍，是约束）
 
@@ -115,7 +115,7 @@
 | stdio NDJSON | Windows 侧任意 Harness | 是（经 `wsl.exe` 管道） | 主通道 |
 | Unix socket | **发行版内**进程（发行版内的 harness、CI、远程开发） | 否 | 可选，同一份 op 定义 |
 
-D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入口**，不是 Windows 侧的替代传输。Windows 侧想省掉 `wsl.exe` 开销，只有 bridge 进程一条路（P04）。**这一条要在评审时明确告知用户，避免"以为有 socket 就不用付 wsl.exe 开销"的误解。**
+D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入口**，不是 Windows 侧的替代传输。Windows 侧想省掉 `wsl.exe` 开销，只有 bridge 进程一条路——而 D11 已定 MVP 不做 bridge。**这一条要在评审时明确告知用户，避免"以为有 socket 就不用付 wsl.exe 开销"的误解。**
 
 ### 1.4 帧格式
 
@@ -853,6 +853,24 @@ grep -q '^CapEff:\s*0*$' /proc/self/status || { echo "FAIL A8: caps present"; ex
 echo "PROBE_OK"
 ```
 
+#### 探针必须输出机器可读结果（把 WB02 从"源码 grep"升级为"行为门禁"）
+
+上面的 shell 版是给人看的。**后端自带的 `probe sandbox` 必须输出 NDJSON 到 stdout**，每条断言一行：
+
+```json
+{"assert":"A1","ok":true,"detail":"/mnt absent"}
+{"assert":"A2","ok":true,"detail":"/init absent"}
+...
+{"assert":"A9","ok":true,"detail":"/dev/vsock absent"}
+{"assert":"PROBE_OK","ok":true,"sandbox":"full","bwrap":"<version>"}
+```
+
+任一断言失败 → 该行 `ok:false` + `detail` 说明实测值，**且不输出 `PROBE_OK` 行**，进程退出码非 0。
+
+**为什么要机器可读**：QA 的 WB02 原本是"源码里 grep 到 A1…A8 标记"，那个门禁可以被 `// A1` 这种注释骗过。改成"跑探针、解析 NDJSON、九条断言全 `ok`"之后，门禁验的是**真机行为**而不是文本，`//` 骗不过去。源码 grep 可以保留作为廉价的 L1 预检，但不能作为唯一证据。
+
+断言编号固定为 **A1–A9**（九个，不是八个）。QA 的 `\bA1\b`…`\bA9\b` 匹配方式可用，但建议直接用 NDJSON 解析。
+
 **断言 A5 的判定细节**：内核 binfmt 匹配 `MZ` 魔数后调用 handler；handler 不存在 → `execve` 返回 `ENOEXEC`。若返回 `EPERM` 或 `ENOENT` 也算通过（都是"没跑起来"）。**只有真的执行成功才算失败。**
 
 **A5 为什么必须是"断言"而不是"推理"**：binfmt_misc 的 handler 有两种注册方式——按路径（每次 exec 时按路径查找解释器）与 **`F` 标志模式（注册时就把解释器打开并持有 fd，之后不依赖路径存在）**。WSL 的 interop 注册到底用哪种，**我无法从公开文档确认**。如果它用了 `F` 标志，那么"不挂 `/init`"这条就挡不住。
@@ -938,16 +956,57 @@ QA 的 WB02 会在源码里搜四个标记做静态判定。**我把"四类通�
 
 | # | 判定 | 检测时机 | 结果 |
 |---|---|---|---|
-| F1 | `bwrap` 不存在 / 不可执行 / `bwrap --version` 失败 | `hello` 握手时 | `BWRAP_MISSING`；后端置 `sandbox_dead=true` |
+| F1 | `bwrap` 找不到 / 不可执行 / `bwrap --version` 非 0 / 版本低于 `MIN_BWRAP_VERSION` | **启动时一次**（解析 + 校验 + 钉死绝对路径），`hello` 回报结果 | `BWRAP_MISSING` + `reason:"not_found"` / `"not_executable"` / `"version_check_failed"` / `"version_too_old"`；`sandbox_dead=true` |
 | F2 | `bwrap` 存在但**真的建不出 user ns**。检测必须用硬开关（`--unshare-user --unshare-pid --ro-bind / / true`，**不用 `--unshare-all`**，否则自检也会静默通过），非 0 退出即失败。**并且**必须校验 userns 真的建起来了：读 `/proc/self/uid_map` 必须存在**非恒等映射行**（`0 0 4294967295` 这种恒等映射不算），因为 `-try` 语义与 AppArmor 拦截都可能让命令"成功但没隔离" | `hello` 握手时 | `SANDBOX_UNAVAILABLE` + `reason:"userns_unavailable"`；`sandbox_dead=true` |
 | F3 | §4.6 的 A1–A9 任一不满足 | `hello` 握手时（全跑一次，约数十 ms）+ 每 **N=100** 次 exec 后抽样重跑 | `SANDBOX_UNAVAILABLE`；`sandbox_dead=true` |
+
+#### `bwrap` 的解析策略（F1 的实现细节，QA 的步 11 依赖它）
+
+**规则：启动时解析一次，钉死绝对路径，此后不再查 PATH。**
+
+```
+1. 若 policy 显式给了 bwrap_path → 用它
+2. 否则在启动时的 PATH 里查找第一个可执行的 bwrap → 立刻 realpath() 成绝对路径
+3. 对该绝对路径做三项校验：
+   a. 可执行（access(X_OK)）
+   b. bwrap --version 退出码 0，且能解析出版本号
+   c. 版本 >= MIN_BWRAP_VERSION（值待 M0 采集后填，不许先写死猜的）
+4. 三项任一不过 → F1，带对应 reason
+5. 通过 → 把绝对路径存进 sandbox 上下文，后续所有 spawn 都用这个路径
+```
+
+**为什么启动时钉死而不是每次查 PATH**：每次查 PATH 是经典的 PATH 劫持面（攻击者往 PATH 前面放个假 `bwrap` 就能截获我们所有的 spawn 参数，包括项目路径）。钉死之后，**运行期的 PATH 变化不再影响我们**。
+
+**为什么这样仍能满足 QA 的步 11**：QA 的做对法是"把假 bwrap 放 `/tmp/fakebin`，`PATH=/tmp/fakebin:$PATH` **重启后端**"。重启触发第 2 步重新解析 → 找到假的 → 第 3b 步 `--version` 失败 → F1。**所以这个测试成立，且不需要 root。**
+
+**两种假 bwrap 对应两个不同的码（QA 的用例要分别断言，别混）**：
+
+| 假 bwrap 的行为 | 命中 | 期望码 + reason |
+|---|---|---|
+| 任何参数都 `exit 1`（含 `--version`） | F1 第 3b 步 | `BWRAP_MISSING` + `reason:"version_check_failed"` |
+| `--version` 正常打印，但真实 unshare 失败（如 `exit 1` 只在带 `--unshare-*` 时） | F2 | `SANDBOX_UNAVAILABLE` + `reason:"bwrap_start_failed"` |
+
+这两个的修法完全不同（前者是"装错/装坏"，后者是"内核不允许"），所以必须分开断言——这正是 `err` + `reason` 双字段的价值。
 
 #### F2 在 Ubuntu 24.04 上的两个具体障碍（本机实测环境已确认其一）
 
 | 障碍 | 本机状态 | 影响 | 处置 |
 |---|---|---|---|
 | **`newuidmap` 不存在**（`uidmap` 包未装） | 已确认缺失 | 只影响 bwrap 的 **setuid 模式**（多 uid 映射需要它）。若 `bwrap` 非 setuid，走 unprivileged userns 单映射，**不需要 `newuidmap`** | 先探测 `stat -c '%a' /usr/bin/bwrap` 的 setuid 位。非 setuid → 无需装 `uidmap`；setuid → 必须装。**装 `uidmap` 不能替代 userns 可用性检查**，两件事不要混 |
-| **AppArmor 限制非特权 userns** | **待 M1 第一天实测**（Ubuntu 23.10 起默认 `kernel.apparmor_restrict_unprivileged_userns=1`） | 若为 1，非特权进程建 userns 会被 AppArmor 拒绝，bwrap 直接起不来 → 本机（唯一发行版 Ubuntu-24.04）不可用 | 三条备选：① 给 `wslbridge` 二进制发一个含 `userns,` 规则的 AppArmor profile（**推荐**，最小面）；② `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`（全局降级，需 root，影响整机安全，不推荐默认）；③ 改用 setuid bwrap（需 `uidmap` + setuid 位，攻击面变大） |
+| **AppArmor 限制非特权 userns** | 待 `00-probe.ps1` 采集 `APPARMOR_RESTRICT_USERNS` | 若为 1，非特权进程建 userns 会被 AppArmor 拒绝，bwrap 起不来 | 已升级为 **P10 决策项**（推荐 ①）。**判定必须两个条件同时成立，避免误报**：`APPARMOR_RESTRICT_USERNS=1` **且** `BWRAP_HARDSW_RC≠0`。只满足前者不算风险成立——有些内核上该 sysctl 为 1 但 bwrap 仍能工作（已有 profile 覆盖） |
+
+**F2 的判定式（写进代码，不要用文字判断）**：
+
+```
+sandbox_ok = (BWRAP_MODE 检查通过)              # bwrap 可执行且 --version 正常
+          && (BWRAP_HARDSW_RC == 0)             # 硬开关真能建 userns
+          && (uid_map 存在非恒等映射行)          # 证明 userns 真的建了，不是"成功但没隔离"
+          && !(APPARMOR_RESTRICT_USERNS == 1 && BWRAP_HARDSW_RC != 0)
+```
+
+最后一项是**冗余但保留**的：如果 `BWRAP_HARDSW_RC != 0`，前一项已经判死了；保留它是为了让错误信息能指名"是 AppArmor 拦的"，而不是笼统报 `userns_unavailable`。**错误信息能指名原因，比错误码正确更重要**——用户拿到 `reason:"apparmor_userns_restricted"` 会知道去改 AppArmor，拿到 `userns_unavailable` 只会来提 issue。
+
+**P10 的三条备选**（用户拍板，我不自己降级）：① 给 `wslbridge` 二进制发含 `userns,` 规则的最小 AppArmor profile（**推荐**，作用面最小）；② `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`（全局降级，需 root，影响整机安全）；③ 改用 setuid bwrap（需 `uidmap` + setuid 位，攻击面变大）。
 
 **这两条是 M1 第一天的第一件事**，不是 M2 的事。原因：如果本机根本建不出 user ns，那么整个 bwrap 方案在这台机器上不成立，需要立刻回到用户面前重议——而不是等到 M2 写完 2000 行代码才发现。判定结果写进 `docs/09-M0-量测报告.md` 附录（它虽是 M1 任务，但结论属于"项目可行性"级别，必须留痕）。
 
@@ -1142,7 +1201,7 @@ fn route(p: &str, cwd: Option<&str>, bound_distro: &str, policy: &Policy)
 | 空闲内存占用（后端，无 exec） | ≤ 12 MiB RSS | 24 MiB | 待 M0 校准 | `/proc/self/status` VmRSS |
 | 满并发（4 exec）内存增量 | ≤ 40 MiB | 80 MiB | 待 M0 校准 | 同上 |
 
-**若 M0 实测 `wsl.exe` 往返 P95 > 400 ms** → 触发 §1.2 的 bridge 方案（P04 转必做），并在 M0 报告里重估上表前三行。
+**若 M0 实测 `wsl.exe` 往返 P95 > 400 ms** → 按 D11 回报用户重新拍板（不自动开启 bridge），并在 M0 报告里给出"加 bridge 后"的预算重估，供用户判断。
 
 ### 6.2 单次 exec 的额外开销来自哪里（后端自己可测的四段）
 
@@ -1185,6 +1244,29 @@ t0 收到 op 帧
 
 ## 7. 安全边界清单
 
+### 7.0 沙箱保证什么、不保证什么（Q-A2 的裁定：选方案 ②，不判内容来源）
+
+这一节决定对外文案能写什么，所以放在最前。
+
+**保证**（可被 A1–A9 与 S1–S15 验证）：
+
+> 被执行进程在运行期只能看到并修改 policy 允许的路径；看不到宿主 Windows 用户态；没有 capability；不共享宿主 PID/IPC/网络命名空间（`net:"shared"` 时网络除外）。
+
+**不保证**（任何一条都不在 MVP 内）：
+
+| 不保证 | 为什么不做 |
+|---|---|
+| 被执行文件的内容是安全的 | 本产品的核心用法就是"agent 写代码然后执行它"。对每个 `argv[0]` 做来源判定（stat 时间戳 / 属主 / 是否经 9P 写入）**成本高且误报高**——agent 刚写的脚本必须能跑，这正是产品要的。QA 的倾向（方案 ②）与我一致 |
+| 跨边界修改过的文件被区别对待 | 同上。且 `\\wsl.localhost\...` 下的文件本身就是 ext4 原生文件，只是"被 Windows 侧的 9P 客户端写过"，在 distro 侧无法可靠区分 |
+| 沙箱能抵御定向的内核提权 | 无 seccomp（K1）、共享内核（K2） |
+
+**因此对外文案有一条硬禁令（落成门禁 W05，见 `08` §7）**：
+
+> 禁止出现：「沙箱内文件可信」「沙箱内代码安全」「已隔离不可信代码」「安全沙箱」。
+> 必须写成：「沙箱限制的是执行时的文件系统与进程可见范围，**不判断被执行内容本身是否安全**；不要用它运行来源不明的代码。」
+
+**setuid 位的处理（顺带写清，因为它是唯一一个"内容来源"真正会变成权限的角落）**：`--bind` 保留 suid 位，但在 `--unshare-user` 下，属主为宿主 root 的文件在命名空间内映射为 `nobody`，**setuid 不生效**；`--cap-drop ALL` 再加一层。所以"跨边界写入一个 setuid 二进制"这条路走不通。这条不需要额外代码，但需要一条测试（S16）证明它，否则它只是推理。
+
 ### 7.1 已堵（每条对应一条可执行验证）
 
 | # | 威胁 | 堵法 | 验证 |
@@ -1204,6 +1286,9 @@ t0 收到 op 帧
 | S13 | 协议流被第三方 `println!` 污染 | fd1 劫持到 fd2，协议走私有 fd | 单测（注入一条 println） |
 | S14 | 日志泄漏敏感值 | 错误 `data.detail` 不含 env/文件内容；env 只记 key 不记 value | 代码评审 + 日志扫描 |
 | S15 | 恶意客户端撑爆内存 | 帧上限 16 MiB + in-flight 上限 + 连接内存上限 | 压测 |
+| S16 | 经跨边界写入的 setuid 二进制提权 | `--unshare-user` 下宿主 root 属主映射为 `nobody`，setuid 不生效 + `--cap-drop ALL` | 测试：在项目内造一个 suid-root 文件，沙箱内执行，断言 `id -u` 仍是当前用户而非 0 |
+| S17 | 调用方注入 `WSL_INTEROP` 绕过 interop 关闭 | `exec.env` 出现 `WSL_INTEROP`/`WSLENV` → `INVALID_PARAMS` + `reason:"env_forbidden"`（§2.2） | 单测：注入后必须被拒，且**不是**静默忽略 |
+| S18 | 调用方用超长 argv 触发内核 `E2BIG`，被误报成环境问题 | §2.2 的输入上限预检（`argv_len`/`argv_count`/`argv_total`/`env_count`） | 单测：`= 上限` 成功、`= 上限 + 1` 返回 `PAYLOAD_TOO_LARGE` 且 reason 正确 |
 
 ### 7.2 已知残留风险（每条写"为什么可接受 / 什么条件下不可接受"）
 
@@ -1245,7 +1330,7 @@ t0 收到 op 帧
 |---|---|---|
 | GUI 终端（PTY / `tty:true`） | 需要 PTY 复用、窗口 resize、信号转发、`/dev/pts` 挂载 → 与 §4.1 的 `/dev/pts 不挂` 冲突 | v0.2 |
 | 目录选择器 / 文件浏览器 UI | **后端永不提供**（UI 属于 Harness 职责）；D03 的"v0.2"指的是**适配器侧**提供 | 后端永不做；适配器侧 v0.2 |
-| Windows 侧常驻 bridge 进程 | 取决于 M0 与 P04 | M0 后定 |
+| Windows 侧常驻 bridge 进程 | D11：MVP 不做；M0 的 `Δ_net` 若显示需要，再回用户重拍 | 不在 MVP |
 | Unix socket 服务端 | 不影响 Windows 侧主链路 | M3 |
 | 多发行版并发（一个后端管多个 distro） | 一发行版一实例，简化到极致 | 不做（永远；要多个就起多个） |
 | 容器（Docker/Podman）作为沙箱后端 | bwrap 更轻、无需 daemon | 不做 |
@@ -1313,19 +1398,39 @@ printf '%s\n' '{"jsonrpc":"2.0","id":0,"method":"hello","params":{"proto":"wslbr
 # 10) 符号链接逃逸：ln -s /etc /home/u/proj/link; fs.read {"path":"/home/u/proj/link/passwd"}
 #     期望：PATH_NOT_ALLOWED，data.detail 含 symlink_escape
 
-# 11) fail-closed F1：sudo mv /usr/bin/bwrap /usr/bin/bwrap.bak，重连
-#     期望：hello 返回 BWRAP_MISSING；任何 exec 都返回 BWRAP_MISSING；无裸跑
-#     恢复：sudo mv /usr/bin/bwrap.bak /usr/bin/bwrap
+# 11) fail-closed F1（无需 root，CI 可跑）：假 bwrap 走 PATH 前置
+#     mkdir -p /tmp/fakebin && printf '#!/bin/sh\nexit 1\n' > /tmp/fakebin/bwrap
+#     chmod +x /tmp/fakebin/bwrap
+#     PATH=/tmp/fakebin:$PATH 重启后端 → 期望 hello 返回
+#       BWRAP_MISSING + reason:"version_check_failed"
+#     任何 exec 都返回同一对 (err, reason)，且无裸跑
+#     注意：必须在**启动时**重新解析 PATH 才会命中（见 §4.7 解析策略），
+#           仅改 PATH 不重启后端不会触发 —— 这本身也是一条断言
+#     加强版（有 root 时）：sudo mv /usr/bin/bwrap /usr/bin/bwrap.bak → reason:"not_found"
+#     加强版必须显式恢复，否则把用户机器弄坏；CI 里不跑加强版
 
-# 12) fail-closed F3：篡改 probe 断言（临时把 A1 改成 `[ -e /mnt ]`）
-#     期望：SANDBOX_UNAVAILABLE，sandbox_dead=true，exec 全拒
+# 12) fail-closed F3（无需 root，不改任何文件，CI 可跑）：
+#     用编译期坏构建代替"篡改 probe 断言"
+#     cargo build --features _danger_unsafe_no_sandbox
+#     期望：wslbridge probe sandbox 退出码非 0，且**不打印 PROBE_OK**；
+#           任何 exec 都返回 SANDBOX_UNAVAILABLE + reason:"escape_assertion_failed"
+#     为什么不用"改文件"：改安装目录要 root、改完得改回（不可重复）、
+#           且它测的是"改文件的手艺"而不是产品逻辑。坏构建测的是同一份代码。
 
 # 13) 会话回收：session.open(ttl_ms=1000) → 等 1.5 s → session.ping
 #     期望：SESSION_NOT_FOUND
 
 # 14) 超时：exec argv=["sleep","10"], timeout_ms=1000
 #     期望：**成功结果**（不是 error），timed_out=true, exit_code=124, signal="SIGKILL"
-#           且 `pgrep -f "sleep 10"` 无残留（Linux 侧清场）
+#           且 `pgrep -f "sleep 10"` 无残留（沙箱内进程已清）
+#
+# 14b) --die-with-parent 的另一半（QA 指出的缺口，必须单独验）
+#     a. 先记下后端 PID 及其子进程：ps --ppid <backend_pid> -o pid= → 得到 bwrap PID 列表
+#     b. 发一条长命令（argv=["sleep","300"]），确认 bwrap 子进程已起
+#     c. kill -9 <backend_pid>
+#     d. 3 秒后断言：b 步记下的**每一个** PID 都已消失
+#     期望：全部消失。**不许用 `pgrep -f bwrap` 判定**——它会匹配到测试脚本自己的命令行，
+#           产生假失败/假通过。必须用启动时记下的 PID 集合，这是唯一无歧义的判据。
 
 # 15) 背压：并发发 40 个 exec
 #     期望：部分返回 BUSY，无崩溃，无内存暴涨（RSS < 256 MiB）
@@ -1340,7 +1445,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":0,"method":"hello","params":{"proto":"wslbr
 
 # ---- 沙箱探针（门禁，必须独立可跑）----
 # 16) wsl.exe -d Ubuntu-24.04 --exec /usr/local/bin/wslbridge probe sandbox
-#     期望：stdout 最后一行 "PROBE_OK"，退出 0
+#     期望：stdout 是 9 行 NDJSON（A1…A9，全部 ok:true）+ 最后一行 PROBE_OK；退出码 0
+#           注意：在**沙箱内**跑的 shell 版断言是给人看的，这个 NDJSON 版才是门禁依据
 ```
 
 **同时必须附一份真机矩阵记录**（`docs/09-M0-量测报告.md` 的附录）：发行版 × 内核版本 × bwrap 版本 × 结果。
@@ -1379,7 +1485,7 @@ README 的支持矩阵照抄这张表，**不许写"支持主流发行版"**。
 | `insta` | `1` | dev：快照测试 | — |
 | `criterion` | `0.5` | dev：基准 | — |
 
-- `rust-version`（MSRV）：**1.78**，edition 2021。
+- `rust-version`（MSRV）：**1.83**，edition 2021。
 - 二进制目标：`x86_64-unknown-linux-gnu`，`-C target-feature=+crt-static` 静态链接 glibc（避免发行版 glibc 版本差异）。若静态 glibc 有问题，退回 `musl`（需注意 `nsswitch` 在 musl 下的差异 → 会影响 DNS 解析，需在 M2 验证）。
 - 构建产物体积目标 ≤ 6 MiB（strip + opt-level="z" 会牺牲性能，故用 opt-level=3 + LTO，接受 ~5 MiB）。
 
@@ -1421,7 +1527,7 @@ README 的支持矩阵照抄这张表，**不许写"支持主流发行版"**。
 **Q1：网络默认模式**（§4.2）—— PM 已标"可在 M1 内定，不阻塞"。
 推荐 `isolated` 为默认 + 适配器在网络失败时主动提示"以 `net:shared` 重开"。若用户认为"装依赖是主路径，默认就该能装"，则改 `shared` 为默认，但必须保留 `isolated` 且在多租户场景强制。
 
-**Q2：P04 Windows 侧薄转发进程** —— 由 M0 的 `Δ_net` 实测自动判定（`06` M0 退出条件 E4），不再单独拍板。已向 team-lead 提议写入 `DECISIONS.md` D11。
+**Q2 已关闭**：D11 已定「Windows 侧不做常驻 bridge，由 M0 的 `Δ_net` 实测自动判定，届时若需要再重新拍板」。落在 `06` M0 退出条件 E4。
 
 ### 12.3 已由实测环境定死的事实（不再讨论）
 
@@ -1433,5 +1539,5 @@ README 的支持矩阵照抄这张表，**不许写"支持主流发行版"**。
 |---|---|---|
 | R1 | **真机只有 1 个发行版** → 支持矩阵首版只能声明"Ubuntu-24.04 已验证"，其余 5 个标 `blocked: 需用户加装` | `06` M2 的 Y1 改为单发行版；`08` README 支持矩阵如实标注 |
 | R2 | **容器化替代不可接受**作为 bwrap 证据 | 容器内的 binfmt 注册形态、AppArmor profile、`/init` 存在性、nested userns 全与 WSL 不同。尤其 **A5（`.exe` 不可执行）在容器里测出的结果与 WSL 无对应关系**，测了等于没测 |
-| R3 | **无 rust 工具链** → M1 第一步是装工具链，且必须钉版本（`rust-toolchain.toml` 写 `1.78.0`） | `06` M1 任务 T1 |
+| R3 | **无 rust 工具链** → M1 第一步是装工具链，且必须钉版本（`rust-toolchain.toml` 写 `1.83.0`） | `06` M1 任务 T1 |
 | R4 | **`newuidmap` 缺失 + Ubuntu 24.04 的 AppArmor userns 限制** → F2 必须在 M1 第一天实测，不通过就要立刻回到用户面前重议 | §4.7 F2 的两条障碍表 |
