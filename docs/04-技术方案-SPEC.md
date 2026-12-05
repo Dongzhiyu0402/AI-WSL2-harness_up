@@ -442,7 +442,7 @@ QA 提出了一套更细的 `WB-ERR`（16 个），其中 4 个与本节冲突�
 |---|---|---|---|
 | `SANDBOX_UNAVAILABLE` | `SANDBOX_UNAVAILABLE` | `bwrap_selfcheck_failed` | 同名 |
 | `SANDBOX_START_FAILED` | `SANDBOX_UNAVAILABLE` | `bwrap_start_failed` | F2 判定 |
-| `SANDBOX_ESCAPE_DETECTED` | `SANDBOX_UNAVAILABLE` | `escape_assertion_failed` | F3 判定；`detail.failed_assert` 给 A1–A9 的编号 |
+| `SANDBOX_ESCAPE_DETECTED` | `SANDBOX_UNAVAILABLE` | `escape_assertion_failed` | F3 判定；`detail.failed_assert` 给 A1–A10 的编号 |
 | `SANDBOX_USERNS_UNAVAILABLE`（本文件新增） | `SANDBOX_UNAVAILABLE` | `userns_unavailable` / `apparmor_userns_restricted` / `uid_map_identity` | F2 判定：bwrap 存在但真的建不出 user ns。三个 reason 分别对应「未知原因」/「AppArmor 拦的」/「命令成功但 uid_map 是恒等映射（等于没隔离）」，**修法各不相同，必须分开报** |
 | `INTEROP_ENABLED` | `SANDBOX_UNAVAILABLE` | `interop_residual` | 检出 interop 残留（4 形态）→ 按 F3 处理，全停 |
 | `PATH_OUT_OF_ROOT` | `PATH_NOT_ALLOWED` | `outside_allowlist` | R1/R2/R6/R7 |
@@ -808,6 +808,54 @@ mode = "rw"
 
 **上线时的验收标准**：以 moby 默认 profile 为基线，白名单补充，跑 8 类命令（`npm ci`、`cargo build`、`python -m pytest`、`git clone`、`make`、`gcc`、`tar`、`ssh-keygen`）全绿，且 `unshare -Ur --map-root-user cat /proc/1/mem` 必须 EPERM。
 
+### 4.6.0 断言 A10：uid 映射必须用「文件属主往返」判定，不许读 `uid_map` 文本
+
+**背景（本机实测遇到的真事）**：宿主侧读 `uid_map` 得 `0 0 4294967295`（初始 ns 的恒等映射，正常），沙箱内读得 `1000 0 1`。按标准字段序 `内ID 外ID 长度` 读，它意味着「沙箱内 1000 ↔ 宿主 0」，即**沙箱进程在宿主侧是 root**——那不是隔离是提权。
+
+**但 `uid_map` 文本不能作为定论，原因有三条，每条都足以让数字读歪**：
+
+| # | 原因 | 后果 |
+|---|---|---|
+| 1 | `uid_map` 的 outside 列是按**读取者所在的 user namespace** 渲染的（内核 `uid_m_show` 用 `seq_user_ns(m)` 翻译）。**在沙箱内读和在宿主读，同一份映射会打出不同数字。** | 沙箱内读出的 `0` 不一定指宿主 root，可能指某个中间 userns 的 0 |
+| 2 | bwrap 在 unprivileged 路径上可能经过中间 user namespace 再进入最终 ns | 真值需要沿 `ns/user` 链逐层换算，人读文本几乎必错 |
+| 3 | 非特权进程在**内核层面不可能**把 outside-uid 0 写进自己的映射（写 `uid_map` 需要父 ns 的 `CAP_SETUID`） | 若文本真读作"映射到宿主 root"，与内核规则矛盾 → 说明读法或读取位置有问题，而不是真的提权 |
+
+第 3 条是最关键的一条：**"提权成功"这个结论与内核的写入规则直接冲突**。冲突说明我们还没把数字读对，不该据此停项目，也不该据此放心——**要换判据。**
+
+**A10 的判据（唯一无歧义的一条，不看任何 `uid_map` 文本）**：
+
+```
+A10（宿主侧执行，不在沙箱内跑；用与 exec 完全相同的 argv 模板）
+  1. 在 session scratch 下准备空目录 <scratch>/uidprobe
+  2. spawn bwrap，在沙箱内执行： sh -c 'id -u > <scratch>/uidprobe/in_id; : > <scratch>/uidprobe/f'
+  3. 沙箱外（后端进程）：
+       assert stat(<scratch>/uidprobe/f).st_uid      == geteuid()
+       assert read(<scratch>/uidprobe/in_id).trim()  == geteuid().to_string()
+  两条全过 → A10 PASS；任一不过 → SANDBOX_UNAVAILABLE + reason:"uid_mapping_mismatch"
+                                + detail:{host_owner, inside_uid, expected}，sandbox_dead=true
+```
+
+**为什么两条都要**：`st_uid` 证明"写出去的字节归谁"，`id -u` 证明"进程自己以为是谁"。两者不一致说明映射里有不可见的一层；只测一条会漏掉"看起来对但实际走中间 ns"的情形。
+
+**为什么抽样重跑必须包含 A10**：A10 是唯一能发现"运行期映射被改掉"的检查（F3 的每 100 次抽样里跑，成本约 5 ms）。
+
+**禁止的判据（写进代码注释）**：
+- 禁止 `grep uid_map` 做判定
+- 禁止在沙箱内读 `uid_map` 并据此判定沙箱是否安全
+- 禁止把"沙箱内 `id -u` 等于调用者 uid"当作**唯一**判据（它单独成立时仍可能是中间 ns）
+- **禁止用 `--uid/--gid` 去"修"映射异常**（理由见下）
+
+**为什么不加 `--uid 1000 --gid 1000`（这是要驳回的一个方案）**：
+
+`--uid` 只是把进程设成**映射里已存在的某个 inside 值**，它**不改映射**。
+
+| 情形 | 加 `--uid 1000` 的后果 |
+|---|---|
+| 映射正常（如 `0 1000 1`，bwrap 默认跑在 inside 0） | inside 1000 **不在映射里** → 进程变成 `65534`(nobody) → 连自己项目的文件都写不了。症状表现为"权限错误"，会被误判成 policy bug |
+| 映射真有问题（映射到宿主 root） | `--uid 1000` 不会修正 outside 列，映射仍是错的，只是换了个 inside 壳 |
+
+所以 `--uid` 属于"既不能修问题、又可能制造问题"的选项。**正确做法是：不传 `--uid/--gid`（保持 bwrap 默认 = 保留调用者身份），用 A10 断言把真值钉死；A10 不过就 fail-closed 停，不做任何"修补式放行"。**
+
 ### 4.6 interop 关闭：三重机制 + 可执行验证断言
 
 **机制（三条独立，任一失效仍有两层）**：
@@ -864,9 +912,7 @@ grep -q '^CapEff:\s*0*$' /proc/self/status || { echo "FAIL A8: caps present"; ex
 echo "PROBE_OK"
 ```
 
-#### 探针必须输出机器可读结果（把 WB02 从"源码 grep"升级为"行为门禁"）
-
-上面的 shell 版是给人看的。**后端自带的 `probe sandbox` 必须输出 NDJSON 到 stdout**，每条断言一行：
+#### 探针必须输出机器可读结果（把 WB02 从"源码 grep"升级为"行为门禁"）上面的 shell 版是给人看的。**后端自带的 `probe sandbox` 必须输出 NDJSON 到 stdout**，每条断言一行：
 
 ```json
 {"assert":"A1","ok":true,"detail":"/mnt absent"}
@@ -880,7 +926,7 @@ echo "PROBE_OK"
 
 **为什么要机器可读**：QA 的 WB02 原本是"源码里 grep 到 A1…A8 标记"，那个门禁可以被 `// A1` 这种注释骗过。改成"跑探针、解析 NDJSON、九条断言全 `ok`"之后，门禁验的是**真机行为**而不是文本，`//` 骗不过去。源码 grep 可以保留作为廉价的 L1 预检，但不能作为唯一证据。
 
-断言编号固定为 **A1–A9**（九个，不是八个）。QA 的 `\bA1\b`…`\bA9\b` 匹配方式可用，但建议直接用 NDJSON 解析。
+断言编号固定为 **A1–A10**（十个；A1–A9 在沙箱内跑，A10 在宿主侧跑，见 §4.6.0）。QA 的 `\bA1\b`…`\bA9\b` 匹配方式可用，但建议直接用 NDJSON 解析。
 
 **断言 A5 的判定细节**：内核 binfmt 匹配 `MZ` 魔数后调用 handler；handler 不存在 → `execve` 返回 `ENOEXEC`。若返回 `EPERM` 或 `ENOENT` 也算通过（都是"没跑起来"）。**只有真的执行成功才算失败。**
 
@@ -904,7 +950,7 @@ echo "PROBE_OK"
 
 | 场景 | 码 | 时机 |
 |---|---|---|
-| 探测发现 interop 在沙箱内**仍然可见**（A1–A9 任一不过） | `SANDBOX_UNAVAILABLE` + `reason:"interop_residual"` + `detail.failed_assert` | 启动期（`hello` / 抽样重跑） |
+| 探测发现 interop 在沙箱内**仍然可见**（A1–A10 任一不过） | `SANDBOX_UNAVAILABLE` + `reason:"interop_residual"` + `detail.failed_assert` | 启动期（`hello` / 抽样重跑） |
 | 调用方**试图执行** Windows 二进制或访问 `/mnt/*` | `INTEROP_BLOCKED` | 运行期（该次 op） |
 
 **不存在"清理后继续"这条代码路径**（我们从不 unregister binfmt、从不改宿主状态），所以 QA 不必为它写用例。
@@ -969,7 +1015,7 @@ QA 的 WB02 会在源码里搜四个标记做静态判定。**我把"四类通�
 |---|---|---|---|
 | F1 | `bwrap` 找不到 / 不可执行 / `bwrap --version` 非 0 / 版本低于 `MIN_BWRAP_VERSION` | **启动时一次**（解析 + 校验 + 钉死绝对路径），`hello` 回报结果 | `BWRAP_MISSING` + `reason:"not_found"` / `"not_executable"` / `"version_check_failed"` / `"version_too_old"`；`sandbox_dead=true` |
 | F2 | `bwrap` 存在但**真的建不出 user ns**。检测必须用硬开关（`--unshare-user --unshare-pid --ro-bind / / true`，**不用 `--unshare-all`**，否则自检也会静默通过），非 0 退出即失败。**并且**必须校验 userns 真的建起来了：读 `/proc/self/uid_map` 必须存在**非恒等映射行**（`0 0 4294967295` 这种恒等映射不算），因为 `-try` 语义与 AppArmor 拦截都可能让命令"成功但没隔离" | `hello` 握手时 | `SANDBOX_UNAVAILABLE` + `reason` 为 `apparmor_userns_restricted` / `uid_map_identity` / `userns_unavailable` 三者之一；`sandbox_dead=true` |
-| F3 | §4.6 的 A1–A9 任一不满足 | `hello` 握手时（全跑一次，约数十 ms）+ 每 **N=100** 次 exec 后抽样重跑 | `SANDBOX_UNAVAILABLE`；`sandbox_dead=true` |
+| F3 | §4.6 的 A1–A10 任一不满足 | `hello` 握手时（全跑一次，约数十 ms）+ 每 **N=100** 次 exec 后抽样重跑 | `SANDBOX_UNAVAILABLE`；`sandbox_dead=true` |
 
 #### `bwrap` 的解析策略（F1 的实现细节，QA 的步 11 依赖它）
 
@@ -999,21 +1045,43 @@ QA 的 WB02 会在源码里搜四个标记做静态判定。**我把"四类通�
 
 这两个的修法完全不同（前者是"装错/装坏"，后者是"内核不允许"），所以必须分开断言——这正是 `err` + `reason` 双字段的价值。
 
-#### F2 在 Ubuntu 24.04 上的两个具体障碍（本机实测环境已确认其一）
+#### F2 的两个障碍：本机实测状态与未验证部分（D25）
+
+**本机实测（WSL2 kernel `6.18.33.1-microsoft-standard-WSL2`，Ubuntu-24.04，普通用户 uid 1000）**：
+
+| 探测项 | 实测值 | 含义 |
+|---|---|---|
+| `apparmor_restrict_unprivileged_userns` | `ABSENT` | **不是"允许"，是"该限制不存在"**——同表 `apparmor_module=N`，即该内核根本没加载 AppArmor。所以 P10 在本机不命中，原因是**机制缺席**，不是"查过了没问题" |
+| `unprivileged_userns_clone` | `ABSENT` | 该内核没打 Debian/Ubuntu 的那个补丁。**`ABSENT` 必须判为「无此限制」，不许判为「未知」或「失败」**，否则发行版矩阵会大面积假红 |
+| `user/max_user_namespaces` | `30915` | 充足，不是瓶颈 |
+| `bwrap` 权限位 | `755`（非 setuid） | 走 unprivileged 单映射路径，**不需要 `newuidmap`** |
+| `newuidmap` | 缺失 | 同上，只影响 setuid 模式 |
+| 硬开关建 userns | `rc=0` | 能建 |
+
+**结论（措辞必须精确，不许简化成"该风险已消除"）**：
+
+> P10 在**本机（WSL2 内核 + AppArmor 未加载）不命中**。
+> **非 WSL 的 Ubuntu 24.04（物理机/云机，AppArmor 加载且 `apparmor_restrict_unprivileged_userns=1`）未验证**，仍按 D25 方案 ① 处置。
+> 也就是说：这是"我们的验证环境恰好没有这个机制"，不是"这个机制不会咬人"。
+
+**为什么这个区别重要**：本机的 `ABSENT` 来自 `apparmor_module=N`（模块未加载）。真实 Ubuntu 24.04 服务器上 AppArmor 是加载的，且该 sysctl 默认 1。所以如果 README 写"已确认无此限制"，用户拿到云机上会立刻踩到，而且我们无法解释——因为我们从未在那个环境验证过。
 
 | 障碍 | 本机状态 | 影响 | 处置 |
 |---|---|---|---|
-| **`newuidmap` 不存在**（`uidmap` 包未装） | 已确认缺失 | 只影响 bwrap 的 **setuid 模式**（多 uid 映射需要它）。若 `bwrap` 非 setuid，走 unprivileged userns 单映射，**不需要 `newuidmap`** | 先探测 `stat -c '%a' /usr/bin/bwrap` 的 setuid 位。非 setuid → 无需装 `uidmap`；setuid → 必须装。**装 `uidmap` 不能替代 userns 可用性检查**，两件事不要混 |
-| **AppArmor 限制非特权 userns** | 待 `00-probe.ps1` 采集 `APPARMOR_RESTRICT_USERNS` | 若为 1，非特权进程建 userns 会被 AppArmor 拒绝，bwrap 起不来 | 已升级为 **P10 决策项**（推荐 ①）。**判定必须两个条件同时成立，避免误报**：`APPARMOR_RESTRICT_USERNS=1` **且** `BWRAP_HARDSW_RC≠0`。只满足前者不算风险成立——有些内核上该 sysctl 为 1 但 bwrap 仍能工作（已有 profile 覆盖） |
+| **`newuidmap` 不存在**（`uidmap` 包未装） | 已确认缺失，但 bwrap 非 setuid 且 `rc=0`，**不构成阻塞** | 只影响 bwrap 的 **setuid 模式**（多 uid/多 gid 映射需要它）。非 setuid 走 unprivileged 单映射，**不需要 `newuidmap`** | 先探测 `stat -c '%a' /usr/bin/bwrap` 的 setuid 位。非 setuid → 无需装 `uidmap`；setuid → 必须装。**装 `uidmap` 不能替代 userns 可用性检查**，两件事不要混 |
+| **AppArmor 限制非特权 userns** | 本机 `ABSENT`（模块未加载）→ 不命中 | 若在加载 AppArmor 的 Ubuntu 24.04 上为 1，非特权进程建 userns 会被拒，bwrap 起不来 | 已升级为 **P10 / D25 决策项**（推荐 ①）。**判定必须两个条件同时成立**：`APPARMOR_RESTRICT_USERNS=1` **且** `BWRAP_HARDSW_RC≠0`。只满足前者不算风险成立（有些内核 sysctl 为 1 但已有 profile 覆盖，bwrap 照样能跑） |
+| **uid 映射是否符合预期** | **待 `A10` 断言判定**（见 §4.6.0），不许用 `uid_map` 文本推断 | 若沙箱内进程映射到宿主 root，则不是隔离而是提权，M2 必须停 | 冻结为断言，见下 |
 
 **F2 的判定式（写进代码，不要用文字判断）**：
 
 ```
 sandbox_ok = (BWRAP_MODE 检查通过)              # bwrap 可执行且 --version 正常
           && (BWRAP_HARDSW_RC == 0)             # 硬开关真能建 userns
-          && (uid_map 存在非恒等映射行)          # 证明 userns 真的建了，不是"成功但没隔离"
+          && A10_uid_roundtrip_ok               # 文件属主往返 + 沙箱内 id -u 都对
           && !(APPARMOR_RESTRICT_USERNS == 1 && BWRAP_HARDSW_RC != 0)
 ```
+
+**注意**：原来这里是「`uid_map` 存在非恒等映射行」，**这一条被 A10 取代了**——因为 `uid_map` 的文本不是可靠判据（见 §4.6.0）。
 
 最后一项是**冗余但保留**的：如果 `BWRAP_HARDSW_RC != 0`，前一项已经判死了；保留它是为了让错误信息能指名"是 AppArmor 拦的"，而不是笼统报 `userns_unavailable`。**错误信息能指名原因，比错误码正确更重要**——用户拿到 `reason:"apparmor_userns_restricted"` 会知道去改 AppArmor，拿到 `userns_unavailable` 只会来提 issue。
 
@@ -1259,7 +1327,7 @@ t0 收到 op 帧
 
 这一节决定对外文案能写什么，所以放在最前。
 
-**保证**（可被 A1–A9 与 S1–S15 验证）：
+**保证**（可被 A1–A10 与 S1–S15 验证）：
 
 > 被执行进程在运行期只能看到并修改 policy 允许的路径；看不到宿主 Windows 用户态；没有 capability；不共享宿主 PID/IPC/网络命名空间（`net:"shared"` 时网络除外）。
 
@@ -1282,7 +1350,7 @@ t0 收到 op 帧
 
 | # | 威胁 | 堵法 | 验证 |
 |---|---|---|---|
-| S1 | 沙箱内执行 Windows 二进制 → 逃出 bwrap | §4.6 三重机制 | probe A1–A9 **+ landmark 判据（§7.3）** |
+| S1 | 沙箱内执行 Windows 二进制 → 逃出 bwrap | §4.6 三重机制 | probe A1–A10 **+ landmark 判据（§7.3）** |
 | S2 | 沙箱内经 `/mnt/c` 读写宿主任意文件 | `/mnt` 不挂载 | probe A1 / A6 |
 | S3 | 路径 `..` 穿出工作区 | 词法归一化 + 越根拒绝 | R1/R2/R6/R7 |
 | S4 | 符号链接穿越（`link -> /etc`） | `openat2(RESOLVE_BENEATH)` | R3 |
@@ -1456,7 +1524,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":0,"method":"hello","params":{"proto":"wslbr
 
 # ---- 沙箱探针（门禁，必须独立可跑）----
 # 16) wsl.exe -d Ubuntu-24.04 --exec /usr/local/bin/wslbridge probe sandbox
-#     期望：stdout 是 9 行 NDJSON（A1…A9，全部 ok:true）+ 最后一行 PROBE_OK；退出码 0
+#     期望：stdout 是 10 行 NDJSON（A1…A10，全部 ok:true）+ 最后一行 PROBE_OK；退出码 0
+#           A1–A9 由沙箱内子进程产出，A10 由后端（沙箱外）产出，见 04 §4.6.0
 #           注意：在**沙箱内**跑的 shell 版断言是给人看的，这个 NDJSON 版才是门禁依据
 ```
 
