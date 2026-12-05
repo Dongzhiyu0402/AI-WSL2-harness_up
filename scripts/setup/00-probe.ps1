@@ -43,6 +43,9 @@ echo "WSL_INTEROP_VAR=${WSL_INTEROP:-NONE}"
 if [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then echo "BINFMT_WSLINTEROP=present"; else echo "BINFMT_WSLINTEROP=absent"; fi
 if [ -e /dev/vsock ]; then echo "DEV_VSOCK=present"; else echo "DEV_VSOCK=absent"; fi
 echo "MNT_DRVFS=$(mount 2>/dev/null | grep -c drvfs || echo 0)"
+echo "APPARMOR_RESTRICT_USERNS=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo NA)"
+echo "APPARMOR_DIR=$([ -d /etc/apparmor.d ] && echo present || echo absent)"
+echo "BWRAP_MODE=$(stat -c %a /usr/bin/bwrap 2>/dev/null || echo NA)"
 echo "FR_SCRATCH=$(df -h /tmp 2>/dev/null | awk 'NR==2{print $4}')"
 # bwrap 能力实测：必须逐项硬开关，不许用 --unshare-all（见 DECISIONS D18）
 if command -v bwrap >/dev/null 2>&1; then
@@ -85,9 +88,12 @@ Write-Host ""
 Write-Host "===== 判定 =====" -ForegroundColor Cyan
 $blocking = @()
 if ($env['BWRAP_PATH'] -eq 'NONE') { $blocking += "缺 bwrap：M1 的 fail-closed 无法验证（且这正是 D08 要求拒绝执行的场景）" }
-if ($env['NEWUIDMAP'] -eq 'NONE')  { $blocking += "缺 newuidmap（uidmap 包未装）：setuid 模式不可用，只能走 unprivileged userns" }
-if ($env['BWRAP_HARDSW_RC'] -ne '0') { $blocking += "bwrap 硬开关实测失败（rc=$($env['BWRAP_HARDSW_RC'])）：userns 大概率被禁，见 BWRAP_ERR" }
-if ($env['CARGO'] -eq 'NONE')      { $blocking += "发行版内无 Rust 工具链：先跑 01-bootstrap.ps1" }
+if ($env['BWRAP_HARDSW_RC'] -ne '0') { $blocking += "bwrap 硬开关实测失败（rc=$($env['BWRAP_HARDSW_RC'])）：见 BWRAP_ERR" }
+if ($env['APPARMOR_RESTRICT_USERNS'] -eq '1' -and $env['BWRAP_HARDSW_RC'] -ne '0') {
+    $blocking += "【一号风险成立】Ubuntu 24.04 默认 kernel.apparmor_restrict_unprivileged_userns=1，非特权 userns 被 AppArmor 拒绝 → bwrap 起不来。三条备选：① 给 wslbridge 二进制发含 userns, 规则的 AppArmor profile（推荐，最小面）② sysctl 置 0（全局降级，影响整机）③ setuid bwrap（需 uidmap，攻击面变大）。需用户拍板。"
+}
+if ($env['NEWUIDMAP'] -eq 'NONE') { $blocking += "缺 newuidmap：仅影响 bwrap 的 setuid 模式；若 BWRAP_MODE 非 4xxx 可先不装（先看 BWRAP_HARDSW_RC 再过判断）" }
+if ($env['CARGO'] -eq 'NONE')      { $blocking += "发行版内无 Rust 工具链：先跑 01-bootstrap.ps1（rustup 装 1.83.0，不用 apt 的 rustc）" }
 if ($env['BINFMT_WSLINTEROP'] -eq 'present') { $blocking += "interop handler 仍可见：A5 断言必须在真机验证（容器里跑不算）" }
 
 if ($blocking.Count -eq 0) {

@@ -255,6 +255,26 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 
 **为什么默认 `shell:false`**：`shell:true` 会引入引号转义、glob 展开、管道语义三重不确定性，且 `-lc` 会 source 用户 profile（沙箱内可写的 profile 是持久化通道）。默认数组直传，`shell:true` 显式开启，日志记录 `shell=true` 以便审计。
 
+#### `exec` 的输入上限（写死，必须预检，不许让内核返回 E2BIG）
+
+| 项 | 上限 | 超限返回 | 理由 |
+|---|---|---|---|
+| 单个 `argv` 元素字节数 | **131072**（`MAX_ARG_STRLEN` = 32 × 4096） | `PAYLOAD_TOO_LARGE` + `reason:"argv_len"` | 内核硬限制，超过必然 `E2BIG` |
+| `argv` 元素个数 | **4096** | `PAYLOAD_TOO_LARGE` + `reason:"argv_count"` | 实用上限；超过说明调用方在拼一个巨型命令，该改用脚本文件 |
+| `argv` 总字节（含 `env` 的 key+value） | **1048576**（1 MiB） | `PAYLOAD_TOO_LARGE` + `reason:"argv_total"` | 栈上限（典型 `RLIMIT_STACK` 8 MiB）的四分之一，给 env 与内核指针数组留余量 |
+| `env` 条目数 | **256** | `PAYLOAD_TOO_LARGE` + `reason:"env_count"` | — |
+| `env` 的 key 格式 | `[A-Za-z_][A-Za-z0-9_]*` | `INVALID_PARAMS` + `detail.field:"env"` | 非法 key 会被 shell 静默丢弃，静默丢弃比报错难查得多 |
+
+**边界语义**：恰好等于上限**必须成功**，不许"等于就拒"。测试要覆盖 `= 上限` 与 `= 上限 + 1` 两个点（QA 的 S15 按此断言）。
+
+**为什么必须预检**：不预检的话，内核返回 `E2BIG`，我们只能映射成 `SPAWN_FAILED`——那会让调用方以为是环境问题去查发行版，实际是自己参数写大了。**把调用方的错归因成环境问题，是最贵的错误。**
+
+**禁止调用方注入的两个环境变量**（安全，不是风格）：
+
+`exec.env` 里出现 `WSL_INTEROP` 或 `WSLENV` → **拒绝**，返回 `INVALID_PARAMS` + `reason:"env_forbidden"`。
+
+不许静默忽略。理由：静默忽略会让调用方以为"我设了它就该生效"，从而在 `interop:"off"` 下误判自己的命令为什么跑不了 Windows 程序。这两个变量只能由后端按 `interop` 模式决定（`off` = 不设；`allow` = 从父进程继承原值，见 §4.6.3），**永远不接受调用方赋值**。这是 interop 三重机制（§4.6）里 M3 那一层的完整性保证——否则"清 WSL_INTEROP"这条可以被一次 `exec.env` 绕过。
+
 ### 2.3 `fs.read`
 
 ```json
@@ -371,16 +391,16 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 | `PARSE_ERROR` | -32700 | 帧不是合法 JSON | 修适配器序列化；**断连重连** | 否 |
 | `INVALID_REQUEST` | -32600 | 缺 `jsonrpc`/`method` | 修适配器 | 否 |
 | `METHOD_NOT_FOUND` | -32601 | 未知 `method` | 降级到 `hello.capabilities` 里的能力集 | 否 |
-| `INVALID_PARAMS` | -32602 | 参数 schema 不符 | 修适配器；`data.detail` 指名哪个字段 | 否 |
+| `INVALID_PARAMS` | -32602 | 参数 schema 不符；或 `exec.env` 含 `WSL_INTEROP`/`WSLENV`（`reason:"env_forbidden"`） | 修适配器；`data.detail.field` 指名哪个字段 | 否 |
 | `INTERNAL` | -32603 | 后端未预期错误 | 上报 + 带 `data.trace_id`；**不要盲目重试** | 视情况 |
 | `SPAWN_FAILED` | -32000 | `wsl.exe` 起不来 / 后端二进制不可执行 / fork 失败；或连接被意外关闭（`reason:"session_lost"`，由适配器合成，见下方第 5 条） | 检查发行版是否已安装、二进制权限；`session_lost` 时重建会话后重发一次；**重试 1 次后放弃** | 1 次 |
 | `TIMEOUT` | -32001 | **后端自身**产不出结果（收集阶段卡死 / 帧写出超时 / fs op 超 30 s）。**命令自己超时不算**，那走 `exec` 结果的 `timed_out:true` | 见 §2.2「超时的语义归属」；fs op 可重试 | 是（fs 只读） |
 | `SANDBOX_UNAVAILABLE` | -32002 | §3.3 三条判定任一成立 | **停止一切 exec**，向用户报"沙箱不可用"；不得自行降级裸跑 | 否（需人修环境） |
-| `BWRAP_MISSING` | -32003 | `bwrap` 二进制不存在 / 不可执行 / 版本过低 | 提示 `apt install bubblewrap`；**同上不得降级** | 否 |
+| `BWRAP_MISSING` | -32003 | `bwrap` 找不到 / 不可执行 / `--version` 非 0 / 版本过低。`data.reason` 区分：`not_found` / `not_executable` / `version_check_failed` / `version_too_old` | 提示 `apt install bubblewrap`；**不得降级裸跑** | 否 |
 | `PATH_NOT_ALLOWED` | -32004 | 路径不在 allowlist / 判定为 win32 平面 / `..` 穿出 / symlink 逃逸 | 调 `route.resolve` 看 `data.plane`；win32 平面**改用宿主原生文件 API** | 否 |
 | `SESSION_NOT_FOUND` | -32005 | `session` 不存在 / 已回收 / 属于别的连接 | `session.open` 重建，重发一次 | 1 次 |
 | `INTEROP_BLOCKED` | -32006 | 试图执行 Windows 二进制，或访问 `/mnt/*` | 改用发行版内原生工具；**这是设计意图不是故障** | 否 |
-| `PAYLOAD_TOO_LARGE` | -32007 | 单帧 > 16 MiB，或内联字段超阈值 | 改走分片（`fs.read` 的 offset/length、`fs.write` 的 stream） | 否 |
+| `PAYLOAD_TOO_LARGE` | -32007 | 单帧 > 16 MiB，或内联字段超阈值，或 `argv`/`env` 超 §2.2 上限。`reason`: `frame` / `field` / `argv_len` / `argv_count` / `argv_total` / `env_count` | 改走分片（`fs.read` 的 offset/length、`fs.write` 的 stream）或缩小参数 | 否 |
 | `UNSUPPORTED` | -32008 | `tty:true`、`recursive+max_depth>1`（MVP 未实现项） | 读 `hello.capabilities`，走替代路径 | 否 |
 | `IO_ERROR` | -32009 | 权限不足 / 磁盘满 / `etag_mismatch` / 目标非普通文件 | 看 `data.reason`；`etag_mismatch` 应重读后重写 | 视 reason |
 | `PROTOCOL_VERSION_MISMATCH` | -32010 | `hello.proto` 主版本不符 | 升级适配器或后端；**不得继续** | 否 |

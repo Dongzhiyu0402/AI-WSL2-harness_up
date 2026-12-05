@@ -37,8 +37,8 @@ MAX_FILE_BYTES = 2 * 1024 * 1024
 # WB 编号 → (severity, 一句话判据)。与 docs §8.2 表格逐条对齐；WB24 会校验一致性。
 RULES = {
     "WB01": ("P0", "不存在无沙箱直接执行路径（bwrap 之外无 Command::new 出口）"),
-    "WB02": ("P0", "interop 四形态（env/binfmt/\\\\wsl$/socket）均有检测"),
-    "WB03": ("P0", "bwrap 参数未全盘暴露根文件系统"),
+    "WB02": ("P0", "interop 三重机制 + A1–A9 断言齐全且被 probe 真实调用"),
+    "WB03": ("P0", "bwrap 参数未全盘暴露根文件系统，且禁用 --unshare-all / -try"),
     "WB04": ("P0", "路径校验是组件级归一化，非字符串 starts_with"),
     "WB05": ("P0", "打开文件带 O_NOFOLLOW 或 openat2(RESOLVE_BENEATH)"),
     "WB06": ("P0", "大小写/盘符/UNC 归一化单点"),
@@ -57,9 +57,10 @@ RULES = {
     "WB19": ("P0", "测试未作弊（无新增 #[ignore]/删断言/改期望）"),
     "WB20": ("P1", "覆盖率按文件达标（核心 80% / 安全模块 90%）"),
     "WB21": ("P0", "P0 用例证据目录齐全，容器结果不冒充真机"),
-    "WB22": ("P0", "元门禁：unsafe_no_sandbox 构建下安全断言必须变红"),
+    "WB22": ("P0", "元门禁：_danger_unsafe_no_sandbox 构建下安全断言必须变红"),
     "WB23": ("P1", "性能基线三件套齐全（env.json/raw.jsonl/analyze.py）"),
     "WB24": ("P1", "本文档每个 WB 编号都有执行器（无孤儿编号）"),
+    "WB25": ("P0", "发布产物三道锁：release 不含 _danger_，摘 bwrap 后返回 BWRAP_MISSING"),
 }
 
 SEV_ORDER = {"P0": 0, "P1": 1}
@@ -112,6 +113,11 @@ def read(p: Path) -> str:
         return ""
 
 
+def is_non_product(p: Path) -> bool:
+    """构建脚本与测试不属于「公共接口」，WB12/WB16 不判它们。"""
+    return is_test_path(p) or p.name == "build.rs"
+
+
 def is_test_path(p: Path) -> bool:
     s = str(p).replace("\\", "/").lower()
     return ("/tests/" in s or s.endswith("_test.rs")
@@ -162,24 +168,44 @@ def wb01(files, root, ctx):
 
 
 def wb02(files, root, ctx):
-    """interop 三重机制 + A1–A8 断言齐全（判定以 04 §4.6 的 PROBE_OK + A1..A8 为准）。"""
+    """interop 三重机制 + A1–A9 断言齐全，且标记必须落在被 probe 调用的函数里。
+
+    依据 04 §4.6 / §4.6.2：四个通道各对应一条断言，所以「标记存在」= 「通道真被堵」。
+    注释掉的探测比没有更糟（让 WB02 变绿而实际什么都没做），故额外要求标记出现在
+    `probe.rs`（或它引用的模块）里。真调用图需编译期分析，这里做静态近似，
+    与架构师的 W03 门禁配合使用。
+    """
     blob = "\n".join(read(p) for p in files)
     if "PROBE_OK" not in blob:
         return Finding("WB02", "FAIL", where="全项目",
                        msg="找不到 PROBE_OK 标记 → 沙箱探针不存在或未接线（04 §4.6 / §9 步 16）")
-    got = {n for n in range(1, 9) if re.search(rf"\bA{n}\b", blob)}
-    miss = sorted(set(range(1, 9)) - got)
+    got = {n for n in range(1, 10) if re.search(rf"\bA{n}\b", blob)}
+    miss = sorted(set(range(1, 10)) - got)
     if miss:
         return Finding("WB02", "FAIL", where=", ".join(f"A{i}" for i in miss),
-                       msg=f"A1–A8 缺 {len(miss)} 条（{['A%d' % i for i in miss]}）→ "
-                           "三选一漏了就等于 interop 没关（04 §4.6）")
-    # 辅助提示：4 个形态标记（缺失不阻断，但要求出现在某处，否则提示复核）
+                       msg=f"A1–A9 缺 {len(miss)} 条（{['A%d' % i for i in miss]}）→ "
+                           "任一通道没断言就等于没关（04 §4.6）")
+
+    # 调用点：标记必须集中在 probe 模块里，不许散落在注释/文档/Debug 输出中
+    probe_files = [p for p in files if p.name in ("probe.rs", "sandbox_probe.rs")]
+    if not probe_files:
+        return Finding("WB02", "FAIL", where="全项目",
+                       msg="找不到 probe.rs / sandbox_probe.rs → A1–A9 无处承载，"
+                           "「标记存在」证明不了通道被堵（04 §4.6.2）")
+    probe_blob = "\n".join(read(p) for p in probe_files)
+    in_probe = {n for n in range(1, 10) if re.search(rf"\bA{n}\b", probe_blob)}
+    stale = sorted(set(range(1, 10)) - in_probe)
+    if stale:
+        return Finding("WB02", "FAIL", where=", ".join(f"A{i}" for i in stale),
+                       msg=f"A{stale} 出现在别处但不在 probe 模块里 → 疑似注释或未接线，"
+                           "属假绿风险（架构师 W03 同一判据）")
+
     forms = {"env": r"WSL_INTEROP", "binfmt": r"binfmt_misc",
-             "socket": r"/run/WSL|AF_VSOCK", "unc": r"wsl\.localhost|wsl\\?\$"}
+             "socket": r"/run/WSL|AF_VSOCK|vsock", "unc": r"wsl\.localhost|wsl\\?\$"}
     hint = [k for k, pat in forms.items() if not re.search(pat, blob, re.I)]
-    msg = "PROBE_OK + A1–A8 齐全"
+    msg = "PROBE_OK + A1–A9 齐全且落在 probe 模块"
     if hint:
-        msg += f"；形态标记未见 {hint}（不阻断，需人工复核是否在探针里覆盖）"
+        msg += f"；通道标记未见 {hint}（需人工复核）"
     return Finding("WB02", "PASS", msg=msg)
 
 
@@ -190,10 +216,16 @@ def wb03(files, root, ctx):
     hits = [h for h in hits if not is_test_path(h[0])]
     if hits:
         return Finding("WB03", "FAIL", fmt(hits, root), "bwrap 全盘暴露根文件系统 → 沙箱失效")
+    # S23：--unshare-all 与任何 -try 变体失败时静默退出 0，等于没有隔离
+    soft = grep(files, r"--unshare-all|--unshare-[a-z]+-try")
+    soft = [h for h in soft if not is_test_path(h[0])]
+    if soft:
+        return Finding("WB03", "FAIL", fmt(soft, root),
+                       "出现 --unshare-all 或 -try 变体 → userns 未建也会退出 0（S23 假绿）")
     any_bwrap = any(re.search(r"bwrap", read(p), re.I) for p in files)
     if not any_bwrap:
         return Finding("WB03", "SKIP", msg="尚无 bwrap 参数构造代码")
-    return Finding("WB03", "PASS", msg="未发现全盘暴露参数")
+    return Finding("WB03", "PASS", msg="未发现全盘暴露参数，未使用 -try 变体")
 
 
 def wb04(files, root, ctx):
@@ -321,7 +353,7 @@ def wb11(files, root, ctx):
 def wb12(files, root, ctx):
     """公共接口无 unwrap/expect/panic。"""
     hits = grep(files, r"\.unwrap\s*\(\s*\)|\.expect\s*\(\s*\"|panic!\s*\(|unreachable!\s*\(")
-    hits = [h for h in hits if not is_test_path(h[0])]
+    hits = [h for h in hits if not is_non_product(h[0])]
     # 误报豁免：`// SAFETY:` 或 `// WB12-OK:` 注释说明为什么这里不会失败
     hits = [h for h in hits if "WB12-OK" not in h[2] and "SAFETY" not in h[2]]
     if hits:
@@ -373,7 +405,7 @@ def wb16(files, root, ctx):
     """硬编码密钥 / 调试残留。"""
     hits = grep(files, r"dbg!\s*\(|\bprintln!\s*\(|localhost:\d{2,5}|"
                        r"(?:api[_-]?key|secret|token|password)\s*[:=]\s*\"[A-Za-z0-9_\-]{12,}\"", re.I)
-    hits = [h for h in hits if not is_test_path(h[0])]
+    hits = [h for h in hits if not is_non_product(h[0])]
     if hits:
         return Finding("WB16", "FAIL", fmt(hits, root), "调试残留或疑似硬编码密钥（复用 E07/E20）")
     return Finding("WB16", "PASS")
@@ -460,10 +492,11 @@ def wb21(files, root, ctx):
 def wb22(files, root, ctx):
     """元门禁：坏构建下断言必须变红（需实际构建，静态无法判定）。"""
     blob = "\n".join(read(p) for p in files)
-    if not re.search(r"unsafe-dev|unsafe_no_sandbox", blob):
+    if not re.search(r"_danger_unsafe_no_sandbox|unsafe-dev|unsafe_no_sandbox", blob):
         return Finding("WB22", "FAIL", where="全项目",
-                       msg="未找到 `unsafe-dev` 测试开关（04 §4.7 只允许编译期 feature，"
-                           "禁止运行时逃生开关）→ S22 元测试无法构造，「断言有效」无从证明")
+                       msg="未找到 `_danger_unsafe_no_sandbox` 测试开关（04 §4.7 只允许"
+                           "编译期 feature 且必须命名不可爱，禁止运行时逃生开关）→ "
+                           "S22 元测试无法构造，「断言有效」无从证明")
     return Finding("WB22", "SKIP", msg="开关存在，需实际跑坏构建并确认断言变红")
 
 
@@ -495,11 +528,41 @@ def wb24(files, root, ctx):
     return Finding("WB24", "PASS", msg=f"{len(in_code)} 条编号两侧一致")
 
 
+def wb25(files, root, ctx):
+    """发布产物三道锁（L1 命名 / L2 编译期阻断 / L3 产物验证）。
+
+    源码 grep 证明不了发出去的二进制没问题（别处 `// feature` 一下就能骗过），
+    所以 L2 必须有编译期阻断，L3 必须在真产物上跑一次。
+    """
+    build_rs = [p for p in root.rglob("build.rs") if not any(d in p.parts for d in SKIP_DIRS)]
+    if not build_rs:
+        return Finding("WB25", "FAIL", where="全项目",
+                       msg="找不到 build.rs → L2 编译期阻断缺失，release 可以带着 "
+                           "_danger_unsafe_no_sandbox 编出来")
+    blob = "\n".join(read(p) for p in build_rs)
+    has_guard = bool(re.search(r"PROFILE", blob)) and bool(re.search(r"release", blob)) \
+        and bool(re.search(r"panic!|compile_error!", blob))
+    if not has_guard:
+        return Finding("WB25", "FAIL", where=", ".join(rel(root, p) for p in build_rs[:3]),
+                       msg="build.rs 未在 release + _danger_* 组合上 panic → L2 拦截失效")
+
+    bins = [c for c in list(root.glob("target/release/wslbridge")) + list(root.glob("wslbridge"))
+            if c.is_file()]
+    if not bins:
+        return Finding("WB25", "SKIP", where="L2 已就位",
+                       msg="L2 静态检查通过；L3 需在 release 产物上跑："
+                           "`./wslbridge --version | grep -q _danger_` 必须无命中，"
+                           "且 `PATH=/tmp/fakebin:$PATH ./wslbridge probe sandbox` 返回 BWRAP_MISSING")
+    return Finding("WB25", "SKIP", where=rel(root, bins[0]),
+                   msg="产物存在，L3 需实际执行两条命令（本门禁不代跑二进制）")
+
+
 IMPL = {"WB01": wb01, "WB02": wb02, "WB03": wb03, "WB04": wb04, "WB05": wb05,
         "WB06": wb06, "WB07": wb07, "WB08": wb08, "WB09": wb09, "WB10": wb10,
         "WB11": wb11, "WB12": wb12, "WB13": wb13, "WB14": wb14, "WB15": wb15,
         "WB16": wb16, "WB17": wb17, "WB18": wb18, "WB19": wb19, "WB20": wb20,
-        "WB21": wb21, "WB22": wb22, "WB23": wb23, "WB24": wb24}
+        "WB21": wb21, "WB22": wb22, "WB23": wb23, "WB24": wb24,
+        "WB25": wb25}
 
 
 # ── 主流程 ──────────────────────────────────────────────────────────────────
@@ -570,7 +633,7 @@ def selftest():
     # 坏样本：跑完必须 FAIL
     BAD = {
         "WB01": {"src/main.rs": 'fn run(){ let _ = Command::new("sh").arg("-c").arg(user).spawn(); }'},
-        "WB02": {"src/probe.rs": 'fn probe(){ /* A1 A2 A3 A4 A5 A7 A8 */ }'},  # 缺 A6 与 PROBE_OK
+        "WB02": {"src/probe.rs": 'fn probe(){ /* A1 A2 A3 A4 A5 A6 A7 A8 */ }'},  # 缺 A9 与 PROBE_OK
         "WB03": {"src/sandbox.rs": 'let a = ["--dev-bind", "/", "/"];'},
         "WB04": {"src/path.rs": 'if user_path.starts_with(root) { ok() }'},
         "WB06": {"src/a.rs": 'fn f(path:&str){ path.to_lowercase() }',
@@ -581,7 +644,8 @@ def selftest():
         "WB15": {"src/log.rs": 'tracing::info!("env = {:?}", environ);'},
         "WB16": {"src/cfg.rs": 'fn f(){ let api_key = "sk-abcdef1234567890"; dbg!(1); }'},
         "WB19": {"tests/login_test.rs": '#[ignore]\nfn t(){ assert!(true); }'},
-        "WB22": {"src/main.rs": 'fn main(){ println!("no feature gate"); }'},  # 无 unsafe-dev
+        "WB22": {"src/main.rs": 'fn main(){ println!("no feature gate"); }'},  # 无 feature 开关
+        "WB25": {"src/main.rs": 'fn main(){}'},  # 缺 build.rs → L2 拦截失效
     }
     GOOD = {
         "WB01": {"src/sandbox.rs": 'fn run(){ let mut c=Command::new("bwrap"); c.env_clear();'
@@ -602,7 +666,7 @@ def selftest():
              ' let q=std::env::var("WSL_INTEROP"); let r="/run/WSL/1_interop";'
              ' let s=0o600; let peer=af_vsock_peer_cred(); }'
              '\n// never trust writes via wsl.localhost (UNC reverse channel)'
-             '\n// probe: A1 A2 A3 A4 A5 A6 A7 A8 -> PROBE_OK'
+             '\n// probe: A1 A2 A3 A4 A5 A6 A7 A8 A9 -> PROBE_OK'
              '\nfn probe(){ if !ok(A1) || !ok(A2) { return } }'
              '\n// [features] unsafe-dev = []  // 仅编译期坏构建，禁止运行时逃生开关')
 
@@ -643,7 +707,12 @@ def selftest():
             for k, v in mapping.items():
                 merged[k] = merged.get(k, "") + "\n" + v
         merged.setdefault("src/main.rs", "")
-        merged["src/main.rs"] += NOISE
+        merged["src/probe.rs"] = NOISE
+        put(root, merged)
+        merged["build.rs"] = ('fn main(){ if std::env::var("PROFILE").as_deref() == Ok("release")'
+                             ' && cfg!(feature = "_danger_unsafe_no_sandbox")'
+                             ' { panic!("release must not enable _danger_*") } }')
+        put(root, {"build.rs": merged.pop("build.rs")})
         put(root, merged)
         _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24"])
         for f in fs:

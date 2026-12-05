@@ -35,6 +35,9 @@
 | D19 | 进程拓扑 | **连接即会话域**：后端不做 systemd daemon，stdio 连接断 = 会话清场 = 进程退出。代价是每次 Harness 启动付一次冷启动，这是 M0 首要测量对象 | 架构师 |
 | D20 | M2 是否可以降级 | **允许**：若 M0 探明 WorkBuddy 只能挂 hook、不能替换执行器，M2 退出条件降级为「独立 CLI 可用 + 一家 hook 胶水」，不得为此去 hack 宿主 | 我裁范围（PM P05）；理由：后端价值不依赖任何一家扩展点的形状 |
 | D21 | `/mnt` 处理 | `/mnt/<drive>` **只读 bind 方案被否决**（`execve` 只需读 + 执行位，ro-bind 防不了，等于制造假安全感）；正确做法是 `/mnt` 完全不挂 | 架构师否决 PM 原方案，PM 已撤回留痕 |
+| D22 | Rust 工具链版本 | 统一用 rustup 装 **1.83.0**（`--profile minimal`），**不用 `apt install rustc`**：Ubuntu 源版本偏旧且不受 `rust-toolchain.toml` 控制。M1 结束时改由 `rust-toolchain.toml` 固定 | 我裁；架构师原提 1.78.0，统一到 1.83.0，文档与脚本以此为准 |
+| D23 | opt-out 的风险等级 | interop opt-out 时，K1（无 seccomp）从「可接受」**升为「不可接受」**：默认模式沙箱内看不见 Windows 面，opt-out 后 Windows 用户态整个可见，逃逸面从「内核 0day」扩到「任意 Windows 二进制」。README 必须直说这一句，不能只写在 spec 里 | 架构师；采纳 |
+| D24 | 容器替代真机 | **不接受**容器替代 WSL 真机验证 A5：容器内的 binfmt 注册形态、AppArmor profile、`/init`、nested userns 与 WSL 无对应关系，测了等于没测。支持矩阵如实写「仅 Ubuntu-24.04 已验证」，**禁止写「支持主流发行版」** | 架构师；采纳 |
 
 ## 待决策（等用户拍板，每条带推荐项）
 
@@ -43,6 +46,7 @@
 | P02 | 是否提供一键安装脚本 | 提供 install.sh + install.ps1 / 只发二进制 | 提供（M2） | 影响试用转化，不影响技术可行性 |
 | P03 | qoder 等国内 Harness 扩展点的探明责任 | 用户提供文档与内测资格 / 我方逆向探明 | 用户提供 | 适配层矩阵对应行只能标「待探明」，M2 无法排期 |
 | P09 | 网络默认模式 | isolated + 失败时可 `net:shared` 重开（推荐）/ 默认 shared | isolated | 可在 M1 内定，不占本轮决策预算 |
+| **P10（一号风险）** | Ubuntu 24.04 默认 `kernel.apparmor_restrict_unprivileged_userns=1`，非特权 userns 可能被 AppArmor 拒绝，导致 bwrap 起不来 | ① 给 wslbridge 二进制发含 `userns,` 规则的 AppArmor profile（推荐：最小攻击面、只影响本程序）／② `sysctl -w ...=0`（全局降级、需 root、影响整机）／③ setuid bwrap（需 uidmap + setuid 位，攻击面最大） | ① | 若成立且不选，M1 的沙箱部分在这台机器上不成立，整个 D08 fail-closed 方案要回头重议 |
 
 ## 已撤回 / 被否决（留痕，不删除）
 
