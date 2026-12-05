@@ -28,7 +28,10 @@ param(
     [int]$N = 20,
     [int]$Warm = 3,
     [int]$FileCount = 2000,
-    [switch]$Strong
+    [switch]$Strong,
+    # 只跑指定命令，例：-Only tar,grep -N 200
+    # 用途：短命令的结论已经定性（必输），正式轮没必要为它们付 200 次采样
+    [string[]]$Only = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -153,6 +156,13 @@ $cases = @(
 )
 if ($grepOk) {
     $cases += @{ Name='grep'; Desc='全仓递归搜索'; WinInner='findstr /s /m /c:MARKER_7f3a *.txt'; Awrap='findstr /s /m /c:MARKER_7f3a *.txt'; Lin='cd "$HOME/l4repo" && grep -rl --binary-files=without-match MARKER_7f3a --include="*.txt" .' }
+}
+
+if ($Only.Count -gt 0) {
+    $before = $cases.Count
+    $cases = @($cases | Where-Object { $Only -contains $_.Name })
+    Write-Host ("      只跑指定命令：{0}（原 {1} 条 → {2} 条）" -f ($Only -join ','), $before, $cases.Count) -ForegroundColor DarkGray
+    if ($cases.Count -eq 0) { throw "-Only 指定的命令一条都不匹配，可用：list/gitst/gitlog/tar/grep" }
 }
 
 function Percentile($arr, $p) {
