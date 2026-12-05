@@ -99,7 +99,10 @@ def main() -> int:
     if dnote:
         print(f"  ok  D_backend 缺失被标 SKIPPED（{dnote[0]['note']}）")
     else:
-        print("  note 未出现 D_backend SKIPPED 提示（若 analyze 版本变了需同步）")
+        # 这里必须是 fail 而不是 note：
+        # D 臂缺失若被当成 0 参与计算，会算出一个假的巨大收益 —— 这是本项目最危险的一类错，
+        # 因为它不报错、不崩，只是给出一个更好看的结论。
+        fails.append("D_backend 缺失时未标 SKIPPED —— 可能被当成 0 参与计算（会算出假收益）")
 
     print()
     if fails:

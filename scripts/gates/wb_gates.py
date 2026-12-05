@@ -526,11 +526,12 @@ def wb22(files, root, ctx):
 
 def wb23(files, root, ctx):
     """M0 四产物 + 两件脚本。少一件即 M0 判据不成立。"""
-    scripts = [root / "scripts/perf/run_m0.ps1", root / "scripts/perf/analyze.py"]
+    scripts = [root / "scripts/perf/run_m0.ps1", root / "scripts/perf/run_analyze.ps1",
+               root / "scripts/perf/analyze.py", root / "scripts/perf/selftest_contract.py"]
     miss_script = [rel(root, p) for p in scripts if not p.is_file()]
     if miss_script:
         return Finding("WB23", "SKIP", where=", ".join(miss_script),
-                       msg=f"基线脚本缺 {len(miss_script)}/2 → M0 判据无来源")
+                       msg=f"基线脚本缺 {len(miss_script)}/4（run_m0 / run_analyze / analyze / selftest_contract） → M0 判据无来源")
 
     arts = [root / "evidence/env.json", root / "evidence/raw.jsonl",
             root / "evidence/summary.json", root / "evidence/host.txt"]

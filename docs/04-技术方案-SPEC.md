@@ -443,7 +443,7 @@ QA 提出了一套更细的 `WB-ERR`（16 个），其中 4 个与本节冲突�
 | `SANDBOX_UNAVAILABLE` | `SANDBOX_UNAVAILABLE` | `bwrap_selfcheck_failed` | 同名 |
 | `SANDBOX_START_FAILED` | `SANDBOX_UNAVAILABLE` | `bwrap_start_failed` | F2 判定 |
 | `SANDBOX_ESCAPE_DETECTED` | `SANDBOX_UNAVAILABLE` | `escape_assertion_failed` | F3 判定；`detail.failed_assert` 给 A1–A10 的编号 |
-| `SANDBOX_USERNS_UNAVAILABLE`（本文件新增） | `SANDBOX_UNAVAILABLE` | `userns_unavailable` / `apparmor_userns_restricted` / `uid_map_identity` | F2 判定：bwrap 存在但真的建不出 user ns。三个 reason 分别对应「未知原因」/「AppArmor 拦的」/「命令成功但 uid_map 是恒等映射（等于没隔离）」，**修法各不相同，必须分开报** |
+| `SANDBOX_USERNS_UNAVAILABLE`（本文件新增） | `SANDBOX_UNAVAILABLE` | `userns_unavailable` / `apparmor_userns_restricted` / `uid_map_identity` / `uid_not_mapped`（`--uid` 落进未映射区，沙箱内变 65534）/ `uid_mapping_mismatch`（A10 属主不符） | F2 判定：bwrap 存在但真的建不出 user ns。三个 reason 分别对应「未知原因」/「AppArmor 拦的」/「命令成功但 uid_map 是恒等映射（等于没隔离）」，**修法各不相同，必须分开报** |
 | `INTEROP_ENABLED` | `SANDBOX_UNAVAILABLE` | `interop_residual` | 检出 interop 残留（4 形态）→ 按 F3 处理，全停 |
 | `PATH_OUT_OF_ROOT` | `PATH_NOT_ALLOWED` | `outside_allowlist` | R1/R2/R6/R7 |
 | `PATH_SYMLINK_ESCAPE` | `PATH_NOT_ALLOWED` | `symlink_escape` | R3；`openat2` 返回 `EXDEV` |
@@ -624,6 +624,7 @@ QA 引的 runtime-defensive「同一结果的多种表示必须在公共接口�
 | `--die-with-parent` | 必开 | 后端死 → 子进程死，杜绝孤儿 |
 | `--new-session` | 必开 | 阻断 `TIOCSTI` 注入到父终端 |
 | `--unshare-user` | 必开 | 无特权 user ns；同时是 bwrap 工作的前提 |
+| `--uid <CALLER_UID>` / `--gid <CALLER_GID>` | **必开（D29）**，数值来自启动时 `geteuid()`/`getegid()`，严禁硬编码 | 不依赖 bwrap 的默认映射；失败模式与前置校验见 §4.6.0.2 |
 | `--unshare-pid` | 必开 | 进程不可见宿主其他进程；`/proc` 只显示本 ns |
 | `--unshare-ipc` | 必开 | 隔离 SysV shm / POSIX mq |
 | `--unshare-uts` | 必开 | 独立 hostname |
@@ -875,7 +876,7 @@ A10（宿主侧执行，不在沙箱内跑；用与 exec 完全相同的 argv �
 
 **唯一真的会"跨层读错"的东西是 `uid_map` 文本** —— 因为它的 outside 列按**读取者所在 ns** 渲染。这已经处理掉了：A10 不看文本，只看属主往返；且 §4.6.0 明令禁止用 `uid_map` 文本做判定。
 
-#### 但有三条前提会真的让断言测错对象（这才是要防的）
+#### 4.6.0.1.1 但有三条前提会真的让断言测错对象（这才是要防的）
 
 | # | 前提 | 违反后果 | 怎么保证 |
 |---|---|---|---|
@@ -893,16 +894,56 @@ A10（宿主侧执行，不在沙箱内跑；用与 exec 完全相同的 argv �
 
 若确实想查明，一条命令即可：在同一时刻从**宿主 shell** 读一次 `cat /proc/<sandbox_pid>/uid_map`，与沙箱内读到的对比——数字不同即证明"读取者相对渲染"成立。
 
-**为什么不加 `--uid 1000 --gid 1000`（这是要驳回的一个方案）**：
+### 4.6.0.2 显式 `--uid`/`--gid` 的 argv 形态（D29 已拍板，按此实现 + 三道前置校验）
 
-`--uid` 只是把进程设成**映射里已存在的某个 inside 值**，它**不改映射**。
+D29 的理由我接受：**默认映射今天对，换内核或换 bwrap 版本不一定还对，所以要显式化。** 但显式化本身有一个必须防的失败模式，所以给出实现时同时给校验。
 
-| 情形 | 加 `--uid 1000` 的后果 |
-|---|---|
-| 映射正常（如 `0 1000 1`，bwrap 默认跑在 inside 0） | inside 1000 **不在映射里** → 进程变成 `65534`(nobody) → 连自己项目的文件都写不了。症状表现为"权限错误"，会被误判成 policy bug |
-| 映射真有问题（映射到宿主 root） | `--uid 1000` 不会修正 outside 列，映射仍是错的，只是换了个 inside 壳 |
+**失败的机制（必须先知道，否则会误判成 policy bug）**：`--uid` 只是把子进程设成**映射里已存在的某个 inside 值**，它**不改映射**。若 bwrap 在非 setuid 路径上只写了单行映射且未包含该 inside 值，子进程会掉进未映射区变成 `65534`(nobody)——症状是"权限错误"，但属主、policy 看起来全对，极难归因。
 
-所以 `--uid` 属于"既不能修问题、又可能制造问题"的选项。**正确做法是：不传 `--uid/--gid`（保持 bwrap 默认 = 保留调用者身份），用 A10 断言把真值钉死；A10 不过就 fail-closed 停，不做任何"修补式放行"。**
+**唯一允许的 argv 形态**：
+
+```
+bwrap
+  --unshare-user                      # 硬开关，不用 -try
+  --uid  <CALLER_UID>                 # 数值 = 启动时 geteuid()，绝不硬编码、绝不读配置文件
+  --gid  <CALLER_GID>                 # 数值 = 启动时 getegid()
+  --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup
+  [--unshare-net | --share-net]
+  ... 挂载与 --clearenv 白名单（§4.1）...
+  -- <argv...>
+```
+
+**"写在哪一层"——只有一个答案：只写在 bwrap 命令行上。**
+
+`--uid`/`--gid` 是 bwrap 自身的参数，语义是「子进程在它新建的 ns 里的 uid」。如果 bwrap 内部存在中间 ns，那属于它的实现细节：**我们的 argv 无法寻址它，也不需要寻址它**。沙箱内的进程自己不做任何 uid 操作——它没有权限，也不该有。所以不存在"外层加还是内层加"的选择题。
+
+**三道前置校验（缺一不可，全部在启动时跑一次）**：
+
+| # | 步骤 | 失败处置 |
+|---|---|---|
+| S1 | 算 `CALLER_UID=geteuid()`、`CALLER_GID=getegid()`，写进 `hello.sandbox` | 取不到 → 启动失败 |
+| S2 | 用上面的 argv 跑 **A10**（宿主侧双断言：`st_uid == CALLER_UID` 且沙箱内 `id -u == CALLER_UID`） | 见 S3a/S3b/S3c |
+| S3a | A10 通过 | 把 `(CALLER_UID, CALLER_GID, bwrap_version)` 写进 `hello.sandbox.verified_uid_combo`，作为已验证组合留痕 |
+| S3b | A10 失败且**沙箱内 `id -u == 65534`** | `SANDBOX_UNAVAILABLE` + `reason:"uid_not_mapped"`。这是「显式 --uid 与当前 bwrap 不兼容」的确定性信号，必须整体 fail-closed |
+| S3c | A10 失败且属主 != `CALLER_UID` | `SANDBOX_UNAVAILABLE` + `reason:"uid_mapping_mismatch"`，整体 fail-closed |
+
+**S3b 是 D29 的真实风险，必须提前说清**：若本机 bwrap 的非 setuid 路径只写单行 `0 <euid> 1`，那么 `--uid <euid>` 就会落进未映射区，命中 S3b。此时**正确处理不是悄悄去掉 `--uid`**（那等于 D29 名存实亡），而是回报「显式 --uid 与该 bwrap 版本不兼容」，由用户在两条路里选：
+
+- **路线 A**：保留显式 `--uid`，改走 setuid bwrap + 装 `uidmap`（攻面扩大，需用户同意）；
+- **路线 B**：不传 `--uid`，但保留 A10 在每次 `hello` + 每 100 次抽样强制执行（**用后置断言达成 D29 的意图：不依赖默认行为**）。
+
+**先跑这条 10 秒命令，就知道本机会命中 S3a 还是 S3b**（不要等写完代码再发现）：
+
+```bash
+bwrap --unshare-user --uid "$(id -u)" --gid "$(id -g)" \
+      --ro-bind / / --dev /dev --proc /proc \
+      sh -c 'echo inside_uid=$(id -u); : > /tmp/uidtest'; echo rc=$?
+stat -c 'owner=%u' /tmp/uidtest
+# inside_uid=1000 且 owner=1000  -> S3a，D29 按上述 argv 直接落地
+# rc!=0 或 inside_uid=65534       -> S3b，显式 --uid 不可用，需回到用户面前选 A/B
+```
+
+**这个预判必须在后端写 argv 之前做，不能边写边试**——因为 S3b 一旦命中，argv 设计与 policy 都要改，不是加个参数的事。
 
 ### 4.6 interop 关闭：三重机制 + 可执行验证断言
 

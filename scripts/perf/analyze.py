@@ -16,6 +16,15 @@
     ms                浮点毫秒（该臂未跑时写 SKIPPED）
     exit              退出码（非 0 计为失败样本，不进分位数）
 
+关于 `warm` 列（**最容易读反的一列，读反的后果是静默丢数据**）：
+    warm=true  = 已预热、**计入统计**（预热样本本来就不该写进 CSV）
+    warm=false = 不计入统计
+    本脚本只统计 warm=true。若整列都写成 false，它会把几百行全部丢弃、
+    三档全判 SAMPLE_INSUFFICIENT —— 而真相是「列语义写反了」。
+    为此有护栏：某 (arm,payload) 有数据行但 warm 全为 false 时，
+    直接报 ALL_ROWS_WARM_FALSE，不再让人去查「是不是跑得不够多」。
+    建议上游把该列改名 post_warmup —— 名字对了，误读就没有了。
+
 四臂（§6.1）：
     A_wrap     Windows 原生 → pwsh -NoLogo -NoProfile 包装 → 目标（现状）
     B_direct   Windows 原生 → CreateProcess 直连（理论下界）
@@ -191,9 +200,17 @@ def load_env(path: Path):
 
 
 # ── 判定 ────────────────────────────────────────────────────────────────────
-def judge(desc, fail_rates, skipped):
+def judge(desc, fail_rates, skipped, warm_false_only=()):
     out = []
     for payload in PAYLOADS:
+        # 先查列语义：有数据却全被 warm=false 滤掉，是最常见的一类"假样本不足"
+        bad_warm = [ARM_LABEL[a] for a in DECISION_ARMS if (a, payload) in warm_false_only]
+        if bad_warm:
+            out.append({"payload": payload, "verdict": "ALL_ROWS_WARM_FALSE",
+                        "detail": f"{bad_warm} 有数据但 warm 全为 false → "
+                                  "warm=true 才计入统计；多半是列语义写反（建议改名为 post_warmup）"})
+            continue
+
         keys = {a: (a, payload, True) for a in DECISION_ARMS}
         short = [ARM_LABEL[a] for a in DECISION_ARMS
                  if desc.get(keys[a], {}).get("n", 0) < THR["n_min"]]
@@ -240,13 +257,15 @@ def judge(desc, fail_rates, skipped):
             db = c["p50"] - d["p50"]
             row["delta_backend_ms"] = round(db, 1)
             row["judge"]["3_backend_within_budget"] = db <= THR["backend_max"]
-        elif "D" in skipped:
+        elif "D" in skipped or ("D", payload, True) not in desc:
+            # 两种情形都算「D 未参与」：显式标 SKIPPED，或整列缺失。
+            # 都必须留一条 note —— 否则契约自测的「D 未被当 0」这条断言会静默降级成 note。
             row["delta_backend_ms"] = None
-            row["note"] = "D_backend 本次 SKIPPED（M0 正常），未参与计算 —— 不当 0"
+            row["note"] = "D_backend 本次 SKIPPED 或缺失（M0 正常），未参与计算 —— 不当 0"
         out.append(row)
 
     prio = {"WRAP_IS_ROOT_CAUSE": 0, "WSL2_WORTH_IT": 1, "NOT_WORTH_IT": 2,
-            "INCONCLUSIVE": 3, "SAMPLE_INSUFFICIENT": 4}
+            "INCONCLUSIVE": 3, "ALL_ROWS_WARM_FALSE": 4, "SAMPLE_INSUFFICIENT": 5}
     worst = min(out, key=lambda x: prio[x["verdict"]])["verdict"] if out else "SAMPLE_INSUFFICIENT"
     return out, worst
 
@@ -268,7 +287,20 @@ def analyze(raw: Path, env: Path):
     fail_rates = {k: fails.get(k, 0) / max(1, fails.get(k, 0) + len(buckets.get(k, [])))
                   for k in set(list(buckets) + list(fails))}
     desc = {k: describe(v) for k, v in buckets.items()}
-    verdicts, overall = judge(desc, fail_rates, skipped)
+
+    # 列语义护栏：某 (arm,payload) 出现数据行，但 warm 集合只有 {False}
+    seen_warm = {}
+    for r in rows:
+        seen_warm.setdefault((r["arm"], r["payload"]), set()).add(r["warm"])
+    warm_false_only = {k for k, v in seen_warm.items() if v == {False}}
+    if warm_false_only:
+        groups = ", ".join(f"{ARM_LABEL.get(a, a)}/{pl}" for a, pl in sorted(warm_false_only))
+        problems.append(
+            f"ALL_ROWS_WARM_FALSE：{groups} 有数据行但 warm 全为 false。"
+            "warm=true 表示「已预热、计入统计」，预热样本本不该写进 CSV；"
+            "此处多半是把这一列读反了（读反只会静默丢数据，不会报错）。"
+            "建议上游把列名改成 post_warmup，用名字防误读。")
+    verdicts, overall = judge(desc, fail_rates, skipped, warm_false_only)
 
     noise = []
     by_block = {}
@@ -392,6 +424,22 @@ def selftest():
             fails.append("缺 env.json 未拒绝")
         else:
             print("  ok  缺 env.json → 拒绝出结论")
+
+        # 列语义写反（warm 全 false）必须报 ALL_ROWS_WARM_FALSE，而不是"样本不足"
+        flipped = root / "flipped.csv"
+        with flipped.open("w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["arm", "payload", "block", "warm", "ms", "exit"])
+            for arm, base in (("A_wrap", 4300.0), ("B_direct", 240.0), ("C_wsl", 60.0)):
+                for i in range(200):
+                    w.writerow([arm, "L2", i // 50 + 1, "false", base + (i % 7), 0])
+        fres = analyze(flipped, root / "env.json")
+        if fres["overall"] != "ALL_ROWS_WARM_FALSE":
+            fails.append(f"warm 全 false 未报 ALL_ROWS_WARM_FALSE（得到 {fres['overall']}）")
+        elif not any("ALL_ROWS_WARM_FALSE" in p for p in fres["problems"]):
+            fails.append("warm 全 false 未写进 problems，报告会只显示「样本不足」")
+        else:
+            print("  ok  warm 全 false → ALL_ROWS_WARM_FALSE（不是 SAMPLE_INSUFFICIENT）")
 
         bad = root / "bad.csv"
         bad.write_text("arm,payload,block,warm,ms,exit\nA_wrap,L1,1,true,abc,0\n",
