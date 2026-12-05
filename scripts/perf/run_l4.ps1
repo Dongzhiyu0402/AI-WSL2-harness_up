@@ -267,7 +267,16 @@ Write-Host "Linux 更慢（≥1.25）：$($loss.Count) 条 → $(($loss | ForEac
 if ($veto.Count -gt 0) { Write-Host "否决项（≥1.50）：$(($veto | ForEach-Object { $_.cmd }) -join ', ')" -ForegroundColor Red }
 
 $promising = ($wins.Count -ge 3) -and ($great.Count -ge 1) -and ($veto.Count -eq 0)
-$suffix = if ($N -lt 100) { 'EXPLORATORY_' } else { '' }
+# -Only 少跑几条时，"赢≥3"这条永远不可能满足（只跑 2 条怎么可能赢 3 条），
+# 会给出一句机械的 INCONCLUSIVE —— 那是规则的缺陷，不是数据的结论。
+# 所以：受限跑（-Only）时按"有效条目里赢的比例"判，并给结论加 SCOPED_ 前缀，
+# 让读者一眼看出"这是对指定子集成立"，而不是"全类目成立"。
+$scoped = ($Only.Count -gt 0)
+if ($scoped) {
+    $needWins = [Math]::Min(3, $valid.Count)
+    $promising = ($valid.Count -gt 0) -and ($wins.Count -ge $needWins) -and ($great.Count -ge 1) -and ($veto.Count -eq 0)
+}
+$suffix = if ($N -lt 100) { 'EXPLORATORY_' } elseif ($scoped) { 'SCOPED_' } else { '' }
 $verdict = if ($promising) { "${suffix}PROMISING" } elseif ($loss.Count -ge 3) { 'NO_SPEEDUP' } else { 'INCONCLUSIVE' }
 
 Write-Host ""
