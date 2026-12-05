@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
+# 只声明**真实存在**的 crate（C5：不建空壳）。
+# sandbox / execops / wslbridge 三个 crate 在 T0 的后续任务里建，届时再往这里加。
+# 之前它们被提前声明过，结果 `cargo build` 在第一步就因找不到 manifest 失败 —— 空壳不只是多余，是直接让构建不可用。
 members = [
     "crates/proto",
-    "crates/sandbox",
-    "crates/execops",
-    "crates/wslbridge",
 ]
 
 # 版本策略：只写大版本，不写 `latest`、不写小版本（08 §1）
@@ -20,8 +20,8 @@ serde_json = "1"
 libc = "0.2"
 
 proto = { path = "crates/proto" }
-sandbox = { path = "crates/sandbox" }
-execops = { path = "crates/execops" }
+# sandbox / execops 的 path 依赖在建出对应 crate 后再加。
+# 提前写在这里会让 cargo 在解析阶段就报错（找不到 manifest）。
 
 [profile.release]
 opt-level = 3
