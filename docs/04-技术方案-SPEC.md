@@ -436,7 +436,21 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 
 ### 2.7.1 与 `07-测试与门禁.md` §1.2 错误码的对账（我是契约唯一签发人，此处裁定）
 
-QA 提出了一套更细的 `WB-ERR`（16 个），其中 4 个与本节冲突或本节未覆盖。裁定如下：**以本节的 18 个 `data.err` 为唯一公共码名**（用户已点名要求含 `SANDBOX_UNAVAILABLE` / `BWRAP_MISSING` / `PATH_NOT_ALLOWED` / `SESSION_NOT_FOUND` / `TIMEOUT` / `INTEROP_BLOCKED` / `SPAWN_FAILED` 七个），QA 的细分全部落到 `data.reason` 枚举。这样既有稳定码名，又不丢 QA 需要的诊断粒度。
+QA 提出了一套更细的 `WB-ERR`（16 个），其中 4 个与本节冲突或本节未覆盖。裁定如下：**以本节的 19 个 `data.err` 为唯一公共码名**（用户已点名要求含 `SANDBOX_UNAVAILABLE` / `BWRAP_MISSING` / `PATH_NOT_ALLOWED` / `SESSION_NOT_FOUND` / `TIMEOUT` / `INTEROP_BLOCKED` / `SPAWN_FAILED` 七个），QA 的细分全部落到 `data.reason` 枚举。这样既有稳定码名，又不丢 QA 需要的诊断粒度。
+
+**`data.reason` 已扩到 35 个，仍由本文件签发**（`errors.rs` 的 `Reason` 枚举）。新增的那些不是实现者擅自加的，全部对应这几轮拍板的决策：
+
+| reason 组 | 来源决策 |
+|---|---|
+| `argv_len` / `argv_count` / `argv_total` / `env_count` | D27 的 `exec` 输入上限（§2.2） |
+| `env_forbidden` | S17：`exec.env` 注入 `WSL_INTEROP`/`WSLENV` 必须拒绝 |
+| `userns_unavailable` / `apparmor_userns_restricted` / `uid_map_identity` / `uid_not_mapped` / `uid_mapping_mismatch` | §4.7 F2 拆出的三个 userns reason + D29 的 A10 两类失败 |
+| `interop_residual` | §4.6.1：探测发现 interop 在沙箱内仍可见（启动期） |
+| `plane_win32` / `other_distro` / `unc_unsupported` / `relative_without_cwd` / `ambiguous` | §5.1 判定表与 §2.7.2 的越界细分 |
+| `policy_deny` | §4.3 B2：deny 命中必须明确报错，不许静默 ENOENT |
+| `session_lost` | §2.7 第 5 条：由适配器合成 |
+
+**签发规则不变**：`data.err`（19 个）是稳定公共契约，**只增不改不删**；`data.reason` 是诊断细分，可以随决策增加，但**每次新增必须在 §2.7 的表或本节登记来源**，否则下一个人看到 35 个 reason 会以为是实现者自己发明的。
 
 | QA 的 `WB-ERR` | 本节的 `data.err` | 本节 `data.reason` | 说明 |
 |---|---|---|---|
