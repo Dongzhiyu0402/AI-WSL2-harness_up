@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# 证据与产物（体积大、含本机信息）
+evidence/
+.design/
+*.csv
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+
+# Windows
+Thumbs.db
+desktop.ini
+
+# 临时
+/tmp/
+*.tmp
