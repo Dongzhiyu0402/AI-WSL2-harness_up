@@ -62,6 +62,7 @@ RULES = {
     "WB24": ("P1", "本文档每个 WB 编号都有执行器（无孤儿编号）"),
     "WB25": ("P0", "发布产物三道锁：release 不含 _danger_，摘 bwrap 后返回 BWRAP_MISSING"),
     "WB26": ("P1", "文案门禁（= 架构师 W05）：禁四类安全措辞 + 必须有「不判断内容本身是否安全」"),
+    "WB27": ("P0", "脚本编码门禁（= W07）：.ps1 必须带 BOM；.sh/.cmd/.bat 必须无 BOM"),
 }
 
 SEV_ORDER = {"P0": 0, "P1": 1}
@@ -662,17 +663,81 @@ def wb26(files, root, ctx):
                    msg=f"{len(docs)} 份文档（{names}）：无禁用措辞 + 免责声明句存在{tail}")
 
 
+_ENC_NOISE = {".git", "target", "node_modules", "vendor", ".cargo"}
+
+
+def _script_paths(root: Path, suffix: str):
+    return sorted(p for p in root.rglob(f"*{suffix}")
+                  if p.is_file() and not any(d in p.parts for d in _ENC_NOISE))
+
+
+def wb27(files, root, ctx):
+    """脚本编码门禁（= 架构师 W07）。
+
+    为什么必须机器判：
+      · `.ps1` 若是 UTF-8 **无 BOM**，Windows PowerShell 5.1 会按 ANSI/GBK 解码 →
+        中文注释变乱码 → 乱码里可能含引号 → 字符串被截断 → 解析器连环报**假语法错误**。
+        用户看到一屏"意外的标记 }"，会以为代码写错了，排查方向直接跑偏。
+      · `.sh` 若**带** BOM，内核找不到解释器（`bad interpreter`），shebang 必须落在字节 0。
+    这两条都是「机器能判、人总会忘」的类型，正好是门禁该收的。
+    """
+    ps1 = _script_paths(root, ".ps1")
+    sh = _script_paths(root, ".sh")
+    bat = _script_paths(root, ".cmd") + _script_paths(root, ".bat")
+    if not ps1 and not sh and not bat:
+        return Finding("WB27", "SKIP", msg="仓库内无 .ps1 / .sh / .cmd / .bat 脚本")
+
+    bom = b"\xef\xbb\xbf"
+    bad = []
+    for p in ps1:
+        try:
+            head = p.read_bytes()[:3]
+        except OSError as e:
+            bad.append((p, 0, f"读不到：{e}"))
+            continue
+        if head != bom:
+            bad.append((p, 0, "缺 UTF-8 BOM → PS 5.1 会按 ANSI/GBK 解码，报假语法错误"))
+    for p in sh:
+        try:
+            data = p.read_bytes()
+        except OSError as e:
+            bad.append((p, 0, f"读不到：{e}"))
+            continue
+        if data[:3] == bom:
+            bad.append((p, 0, "带 BOM → 内核报 bad interpreter（.sh 绝不能加 BOM）"))
+        elif not data.startswith(b"#!"):
+            bad.append((p, 0, "shebang 不在字节 0（可能被 BOM 或空行顶开）"))
+    for p in bat:
+        try:
+            data = p.read_bytes()
+        except OSError as e:
+            bad.append((p, 0, f"读不到：{e}"))
+            continue
+        if data[:3] == bom:
+            bad.append((p, 0, "带 BOM → cmd.exe 报「'\ufeff 不是内部或外部命令」"))
+            continue
+        first = data.split(b"\n", 1)[0].strip()
+        if not first:
+            bad.append((p, 0, "首行为空 → cmd.exe 会先报一条无意义错误，掩盖真正的问题"))
+    if bad:
+        return Finding("WB27", "FAIL", fmt(bad, root),
+                       "脚本编码不合规 → 交付到 Windows 机器上表现为假语法错误")
+    tail = f"；{len(bat)} 个 .cmd/.bat 无 BOM 且首行非空" if bat else ""
+    return Finding("WB27", "PASS",
+                   msg=f"{len(ps1)} 个 .ps1 带 BOM；{len(sh)} 个 .sh 无 BOM 且 shebang 在字节 0{tail}")
+
+
 IMPL = {"WB01": wb01, "WB02": wb02, "WB03": wb03, "WB04": wb04, "WB05": wb05,
         "WB06": wb06, "WB07": wb07, "WB08": wb08, "WB09": wb09, "WB10": wb10,
         "WB11": wb11, "WB12": wb12, "WB13": wb13, "WB14": wb14, "WB15": wb15,
         "WB16": wb16, "WB17": wb17, "WB18": wb18, "WB19": wb19, "WB20": wb20,
         "WB21": wb21, "WB22": wb22, "WB23": wb23, "WB24": wb24,
-        "WB25": wb25, "WB26": wb26}
+        "WB25": wb25, "WB26": wb26, "WB27": wb27}
 
 
 # ── 主流程 ──────────────────────────────────────────────────────────────────
 # 这些规则看的是产物/文档/证据，不依赖 Rust 源码；其余规则无源码时必须 SKIP
-ARTIFACT_RULES = {"WB02", "WB21", "WB23", "WB24", "WB26"}
+ARTIFACT_RULES = {"WB02", "WB21", "WB23", "WB24", "WB26", "WB27"}
 
 
 def run(root: Path, only=None, min_sev="P1"):
@@ -761,6 +826,8 @@ def selftest():
         "WB19": {"tests/login_test.rs": '#[ignore]\nfn t(){ assert!(true); }'},
         "WB22": {"src/main.rs": 'fn main(){ println!("no feature gate"); }'},  # 无 feature 开关
         "WB25": {"src/main.rs": 'fn main(){}'},  # 缺 build.rs → L2 拦截失效
+        "WB27": {"scripts/a.ps1": 'Write-Host "无 BOM 的中文注释"\n'},  # 缺 BOM → 必须 FAIL
+        "WB27|bat_bom": {"scripts/b.bat": b"\xef\xbb\xbf@echo off\r\n"},  # bat 带 BOM → FAIL
     }
     GOOD = {
         "WB01": {"src/sandbox.rs": 'fn run(){ let mut c=Command::new("bwrap"); c.env_clear();'
@@ -788,15 +855,27 @@ def selftest():
     fails = []
 
     def clean(root, src):
+        # 清掉上一轮样本留下的所有产物（不只 *.rs —— .ps1/.sh/README/evidence 也会被
+        # 后续规则扫到，留着会造成跨样本污染，把自己搞成假阳性）
+        import shutil
         for f in list(root.rglob("*.rs")):
             f.unlink()
+        for d in ("scripts", "evidence"):
+            if (root / d).is_dir():
+                shutil.rmtree(root / d)
+        for name in ("README.md", "build.rs"):
+            if (root / name).is_file():
+                (root / name).unlink()
         (root / ".git").mkdir(exist_ok=True)
 
     def put(root, mapping):
         for relpath, code in mapping.items():
             t = root / relpath
             t.parent.mkdir(parents=True, exist_ok=True)
-            t.write_text(code, encoding="utf-8")
+            if isinstance(code, bytes):
+                t.write_bytes(code)
+            else:
+                t.write_text(code, encoding="utf-8")
 
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
@@ -805,15 +884,16 @@ def selftest():
         src = root / "src"
         src.mkdir()
 
-        for rid, mapping in BAD.items():
+        for key, mapping in BAD.items():
+            rid = key.split("|")[0]          # 允许同一规则挂多条坏样本：WB27|bat_bom
             clean(root, src)
             put(root, mapping)
             _, fs = run(root, only=[rid])
             got = fs[0].status if fs else "NONE"
             if got != "FAIL":
-                fails.append(f"{rid} 坏样本未命中（得到 {got}）")
+                fails.append(f"{key} 坏样本未命中（得到 {got}）")
             else:
-                print(f"  ok  {rid} 坏样本命中")
+                print(f"  ok  {key} 坏样本命中")
 
         # 干净工程：9 条规则一次跑，不许误报
         clean(root, src)
@@ -828,12 +908,15 @@ def selftest():
             '\n'.join('{"assert":"A%d","ok":true}' % i for i in range(1, 11)) + '\nPROBE_OK\n')
         merged["README.md"] = ('# wslbridge\n\n沙箱内只能看到发行版原生文件；宿主路径不进沙箱。\n'
                               '本工具**不判断被执行内容本身是否安全**。\n')
+        merged["scripts/ok.ps1"] = b"\xef\xbb\xbfWrite-Host \"ok\"\n"
+        merged["scripts/ok.sh"] = b"#!/bin/sh\ntrue\n"
+        merged["scripts/ok.bat"] = b"@echo off\r\necho ok\r\n"
         merged["build.rs"] = ('fn main(){ if std::env::var("PROFILE").as_deref() == Ok("release")'
                              ' && cfg!(feature = "_danger_unsafe_no_sandbox")'
                              ' { panic!("release must not enable _danger_*") } }')
         put(root, {"build.rs": merged.pop("build.rs")})
         put(root, merged)
-        _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24", "WB26"])
+        _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24", "WB26", "WB27"])
         for f in fs:
             if f.status == "FAIL":
                 fails.append(f"{f.rule} 干净样本误报 — {f.msg}")

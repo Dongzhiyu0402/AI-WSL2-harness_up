@@ -35,6 +35,22 @@
 
 `DECISIONS.md` 的 P02 / P03 / P09，均不阻塞 M0。
 
+## 门禁与脚本现状（2026-12-05 14:50）
+
+- `wb_gates.py` **27 条**：`PASS 3 / FAIL 0 / SKIP 24`。24 条绝大多数因「无 Rust 源码」**不可判**，不是通过。
+- 已落地 6 个本机脚本：`scripts/setup/00-probe.ps1`、`01-bootstrap.ps1`、`02-m0-baseline.ps1`（早期简化版，不作判据）、`03-apparmor-userns.sh`、`04-check-userns.sh`、`05-check-uid-mapping.sh`、`06-check-uid-flag.sh`；`scripts/perf/run_m0.ps1`、`run_analyze.ps1`、`selftest_contract.py`、`analyze.py`。
+- 编码纪律：`.ps1` 必须带 UTF-8 BOM；`.sh`/`.cmd`/`.bat` 必须不带（WB27 拦）。**方向相反，不要「统一加 BOM」。**
+
+## 已实测结论（真机，Ubuntu-24.04 / WSL2 kernel 6.18.33.1）
+
+| 项 | 结论 |
+|---|---|
+| AppArmor userns 限制（P10/D25） | **本机不成立**（`apparmor_module=N`，相关 sysctl 全 ABSENT）；方案 ① 保留给非 WSL 环境 |
+| bwrap userns 可用性（PRB-13） | **PASS**：硬开关 rc=0，沙箱内 pid ns / user ns 均已更换 |
+| uid 映射提权（S26/A10） | **PASS**：沙箱内写出的文件宿主属主 = 1000，非 0 |
+| `--uid/--gid` 可用性（D31） | **待 `06-check-uid-flag.sh` 判定**，S3a 走显式 argv，S3b 走路线 B |
+| M0 性能基线 | **待跑**，这是项目存亡的唯一判据（D10/D14） |
+
 ## 下一步（≤3）
 
 1. 用户在本机 PowerShell 依次跑 `scripts/setup/00-probe.ps1` → `01-bootstrap.ps1` → `02-m0-baseline.ps1`，回传 `evidence/`（M0 唯一入口，我无法代跑）。
