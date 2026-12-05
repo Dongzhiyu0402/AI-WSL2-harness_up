@@ -185,6 +185,10 @@ pub enum Reason {
     Empty,
     // ---- 参数上限 ----
     Frame,
+    /// JSON 嵌套深度超 64（架构师签发）。
+    /// **不许用 `frame`**：`frame` 是「字节数超 16 MiB」，修法是分片；
+    /// 深度超限几乎总是调用方 schema 写错，修法是改适配器。两者混用会让用例分不清该改哪。
+    Depth,
     Field,
     ArgvLen,
     ArgvCount,
@@ -232,6 +236,7 @@ impl Reason {
             Reason::TooLong => "too_long",
             Reason::Empty => "empty",
             Reason::Frame => "frame",
+            Reason::Depth => "depth",
             Reason::Field => "field",
             Reason::ArgvLen => "argv_len",
             Reason::ArgvCount => "argv_count",

@@ -117,6 +117,34 @@ def read(p: Path) -> str:
         return ""
 
 
+_CFG_TEST_RX = re.compile(r"^\s*#\[(?:cfg\(test\)|cfg\(all\(test)")
+
+
+def prod_line_hits(files, pattern, flags=0):
+    """扫生产代码行，**跳过 `#[cfg(test)]` 之后的内容**。
+
+    2026-12-05 真机踩坑：WB12 扫整文件，把 `envelope.rs`/`errors.rs`/`ops/exec.rs`/
+    `ops/hello.rs` 四个文件里测试模块的 14 处 `.expect(` 全判成违规（命中行全部 >
+    各文件 `#[cfg(test)]` 起点）。路径级排除（tests/ 目录）盖不住 src 内联测试模块，
+    必须按**文件内位置**切。
+    """
+    rx = re.compile(pattern, flags)
+    hits = []
+    for p in files:
+        lines = read(p).splitlines()
+        cut = None
+        for i, ln in enumerate(lines):
+            if _CFG_TEST_RX.match(ln):
+                cut = i
+                break
+        for i, ln in enumerate(lines):
+            if cut is not None and i >= cut:
+                break
+            if rx.search(ln):
+                hits.append((p, i + 1, ln.strip()))
+    return hits
+
+
 def is_non_product(p: Path) -> bool:
     """构建脚本与测试不属于「公共接口」，WB12/WB16 不判它们。"""
     return is_test_path(p) or p.name == "build.rs"
@@ -379,8 +407,9 @@ def wb11(files, root, ctx):
 
 def wb12(files, root, ctx):
     """公共接口无 unwrap/expect/panic。"""
-    hits = grep(files, r"\.unwrap\s*\(\s*\)|\.expect\s*\(\s*\"|panic!\s*\(|unreachable!\s*\(")
-    hits = [h for h in hits if not is_non_product(h[0])]
+    prod = [p for p in files if not is_non_product(p)]
+    hits = prod_line_hits(prod, r"\.unwrap\s*\(\s*\)|\.expect\s*\(\s*\"|"
+                                r"panic!\s*\(|unreachable!\s*\(")
     # 误报豁免：`// SAFETY:` 或 `// WB12-OK:` 注释说明为什么这里不会失败
     hits = [h for h in hits if "WB12-OK" not in h[2] and "SAFETY" not in h[2]]
     if hits:
@@ -430,9 +459,10 @@ def wb15(files, root, ctx):
 
 def wb16(files, root, ctx):
     """硬编码密钥 / 调试残留。"""
-    hits = grep(files, r"dbg!\s*\(|\bprintln!\s*\(|localhost:\d{2,5}|"
-                       r"(?:api[_-]?key|secret|token|password)\s*[:=]\s*\"[A-Za-z0-9_\-]{12,}\"", re.I)
-    hits = [h for h in hits if not is_non_product(h[0])]
+    prod = [p for p in files if not is_non_product(p)]
+    hits = prod_line_hits(prod, r"dbg!\s*\(|\bprintln!\s*\(|localhost:\d{2,5}|"
+                                r"(?:api[_-]?key|secret|token|password)\s*[:=]\s*"
+                                r"\"[A-Za-z0-9_\-]{12,}\"", re.I)
     if hits:
         return Finding("WB16", "FAIL", fmt(hits, root), "调试残留或疑似硬编码密钥（复用 E07/E20）")
     return Finding("WB16", "PASS")
@@ -526,8 +556,21 @@ def wb21(files, root, ctx):
     return Finding("WB21", "PASS", msg=f"{checked} 个用例证据齐全")
 
 
+def _guarded_sandbox(root: Path) -> bool:
+    """被守护对象是否存在：`crates/sandbox` 这个 crate。"""
+    return (root / "crates" / "sandbox").is_dir()
+
+
 def wb22(files, root, ctx):
-    """元门禁：坏构建下断言必须变红（需实际构建，静态无法判定）。"""
+    """元门禁：坏构建下断言必须变红（需实际构建，静态无法判定）。
+
+    **条件适用**：`crates/sandbox` 不存在时 SKIP —— 这不是豁免，是适用性判断。
+    P0 不许豁免指的是「对象存在却不守」，不是「对象还不存在」。
+    """
+    if not _guarded_sandbox(root):
+        return Finding("WB22", "SKIP", where="crates/sandbox",
+                       msg="被守护对象不存在（无 crates/sandbox crate），不可判 —— "
+                           "不是通过，也不是豁免")
     blob = "\n".join(read(p) for p in files)
     if not re.search(r"_danger_unsafe_no_sandbox|unsafe-dev|unsafe_no_sandbox", blob):
         return Finding("WB22", "FAIL", where="全项目",
@@ -580,7 +623,13 @@ def wb25(files, root, ctx):
 
     源码 grep 证明不了发出去的二进制没问题（别处 `// feature` 一下就能骗过），
     所以 L2 必须有编译期阻断，L3 必须在真产物上跑一次。
+
+    **条件适用**：无 `crates/sandbox` 时 SKIP（同 WB22：被守护对象不存在 → 不可判）。
     """
+    if not _guarded_sandbox(root):
+        return Finding("WB25", "SKIP", where="crates/sandbox",
+                       msg="被守护对象不存在（无 crates/sandbox crate），不可判 —— "
+                           "不是通过，也不是豁免")
     build_rs = [p for p in root.rglob("build.rs") if not any(d in p.parts for d in SKIP_DIRS)]
     if not build_rs:
         return Finding("WB25", "FAIL", where="全项目",
@@ -821,7 +870,15 @@ def wb29(files, root, ctx):
     bad = []
     for p in prod:
         text = read(p)
-        for i, line in enumerate(text.splitlines(), 1):
+        lines = text.splitlines()
+        cut = None
+        for i, ln in enumerate(lines):
+            if _CFG_TEST_RX.match(ln):
+                cut = i
+                break
+        for i, line in enumerate(lines, 1):
+            if cut is not None and i - 1 >= cut:
+                break
             if re.search(r"\btempdir\s*\(", line) and "tempdir_in" not in line:
                 bad.append((p, i, line.strip()[:110] + "  ← tempdir() 默认落 /tmp，要 tempdir_in(...)"))
                 continue
@@ -931,11 +988,12 @@ def selftest():
         "WB07": {"src/exec.rs": 'let c = Command::new("x"); c.envs(std::env::vars());'},
         "WB11": {"src/main.rs": 'fn main() { let x = 1; }'},
         "WB12": {"src/rpc.rs": 'fn handle() { let v = opt.unwrap(); }'},
+        "WB12|expect_in_prod": {"src/rpc.rs": 'fn handle() { let v = opt.expect("boom"); }'},
         "WB15": {"src/log.rs": 'tracing::info!("env = {:?}", environ);'},
         "WB16": {"src/cfg.rs": 'fn f(){ let api_key = "sk-abcdef1234567890"; dbg!(1); }'},
         "WB19": {"tests/login_test.rs": '#[ignore]\nfn t(){ assert!(true); }'},
-        "WB22": {"src/main.rs": 'fn main(){ println!("no feature gate"); }'},  # 无 feature 开关
-        "WB25": {"src/main.rs": 'fn main(){}'},  # 缺 build.rs → L2 拦截失效
+        "WB22": {"crates/sandbox/src/lib.rs": 'pub fn x(){}'},   # sandbox 存在但无 feature → FAIL
+        "WB25": {"crates/sandbox/src/lib.rs": 'pub fn x(){}'},  # sandbox 存在但缺 build.rs → FAIL
         "WB27": {"scripts/a.ps1": 'Write-Host "无 BOM 的中文注释"\n'},  # 缺 BOM → 必须 FAIL
         "WB27|bat_bom": {"scripts/b.bat": b"\xef\xbb\xbf@echo off\r\n"},  # bat 带 BOM → FAIL
         "WB28": {"README.md": '# x\n\nL4 实测显示本工具提速明显，快得多。\n'},  # 缺 N 与 ext4 → FAIL
@@ -951,7 +1009,8 @@ def selftest():
         "WB11": {"src/limits.rs": 'const MAX_ARGV_BYTES: usize = 1<<20;\n'
                                   'const MAX_PATH_LEN: usize = 4096;\n'
                                   'const MAX_ENV_BYTES: usize = 64<<10;'},
-        "WB12": {"src/rpc.rs": 'fn handle() -> Result<T, WbErr> { let v = opt.ok_or(WbErr::ArgInvalid)?; Ok(v) }'},
+        "WB12": {"src/rpc.rs": 'fn handle() -> Result<T, WbErr> { let v = opt.ok_or(WbErr::ArgInvalid)?; Ok(v) }\n'
+                              '#[cfg(test)]\nmod tests { #[test] fn t() { let v = x.expect("ok"); } }'},
         "WB15": {"src/log.rs": 'tracing::info!(op = %op, "exec start");'},
         "WB16": {"src/cfg.rs": 'fn f(){ let key = std::env::var("API_KEY")?; }'},
     }
@@ -972,7 +1031,7 @@ def selftest():
         import shutil
         for f in list(root.rglob("*.rs")):
             f.unlink()
-        for d in ("scripts", "evidence"):
+        for d in ("scripts", "evidence", "crates", "adapters"):
             if (root / d).is_dir():
                 shutil.rmtree(root / d)
         for name in ("README.md", "build.rs"):

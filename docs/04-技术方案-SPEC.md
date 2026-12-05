@@ -121,8 +121,42 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 
 - **NDJSON**：一行一个 JSON-RPC 2.0 对象，`\n` 结尾，行内不得含裸换行（字符串内换行按 JSON 转义）。
 - **stdout 独占**：后端启动第一步做 `dup(1)` 存为 `proto_fd`，然后把 fd 1 重定向到 fd 2。此后所有协议帧写 `proto_fd`，所有日志写 fd 2。**目的：任何第三方库 `println!` 都不会污染协议流。**
-- 单帧硬上限 **16 MiB**；超限 → `PAYLOAD_TOO_LARGE` 并**丢弃该帧继续服务**（不崩溃）。
-- 未知字段：**忽略**（前向兼容）。未知 `method`：`-32601`。
+- 单帧硬上限 **16 MiB**；超限 → `PAYLOAD_TOO_LARGE` + `reason:"frame"`，并**丢弃该帧继续服务**（不崩溃）。
+- **JSON 嵌套深度上限 64**（本文件签发，见 §1.4.1）；超限 → `PAYLOAD_TOO_LARGE` + `reason:"depth"`。
+- 未知字段：**忽略**（前向兼容）。未知 `method`：`-32601`（硬要求见 §2.1）。
+
+### 1.4.1 JSON 嵌套深度上限 = 64
+
+**取值依据（为什么是 64 而不是更小或更大）**：
+
+| 考量 | 说明 |
+|---|---|
+| 真实需求 ≤ 10 | 本协议最深的合法路径是 `hello.router.rules[].subcmd_in[]`（约 4 层）与 `exec` 的 `env` / `sandbox.degraded_reasons`（约 4 层）。留 6 倍余量 |
+| **上限只能往上改** | 调高是向后兼容的；调低会打断已经合法的调用方。**所以初始值必须偏宽松**，这是唯一一次可以"大方"的时机 |
+| 必须低于 `serde_json` 的 128 兜底 | serde_json 默认 `RECURSION_LIMIT = 128`。我们的 64 先触发，报的是**我们的确定性错误码**；若定在 128 以上，报出来的会是库的通用错误，调用方无法分支 |
+| 是 2 的幂 | 好记、好测、好在文档里对齐 |
+
+**深度定义（必须写死，否则实现与测试会各算各的）**：
+
+- 最外层的 `{` 或 `[` 计为深度 **1**；
+- 每进入一层 `{` 或 `[` 加 1，每退出减 1；
+- **标量（string / number / bool / null）不增加深度**；顶层是标量的帧深度为 0；
+- 深度达到 **64 必须成功**；**65 必须拒绝**。两个点都要有测试（与 §2.2 的"等于上限必须成功"是同一条纪律）。
+
+**实现要求（这条比数字本身重要）**：
+
+**不要手写一个 JSON 预扫描器去数括号。** 那等于新写一个必须正确处理字符串转义（`\"`、`\\`、代理对）的词法分析器——一旦有 bug，攻击者用构造过的字符串就能**静默绕过深度检查**。用自制解析器实现的安全控制，比没有更糟，因为它看起来有。
+
+要求分两段：
+
+| 段 | 做什么 | 为什么 |
+|---|---|---|
+| 1 | 用 `serde_json` 解析（**保留它的 128 兜底，不调 `disable_recursion_limit()`**） | 栈安全由久经考验的库保证，不自己兜 |
+| 2 | 在已解析的 `Value` 树上**用显式栈迭代**算深度，超过 64 → 拒绝 | 迭代不递归，不会爆栈；也不需要第二个解析器 |
+
+代价是多一次 `Value` 分配（有 16 MiB 帧上限兜着，可接受）。v0.2 若要省这次分配，再考虑流式深度计数——**MVP 不做**。
+
+**禁止**：调 `disable_recursion_limit()` 后自行计数。那是拿掉库的保护再自己补一个更弱的。
 
 ---
 
@@ -143,6 +177,17 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 | | `fs.write` | 写文件 |
 | | `fs.list` | 列目录 |
 | | `route.resolve` | 路径平面判定 |
+
+**`method` 必须是显式枚举，未知 `method` 的处理是硬要求**：
+
+| 要求 | 说明 |
+|---|---|
+| 未知 `method` → `METHOD_NOT_FOUND`（-32601） | 且 `data.err` 给 `"METHOD_NOT_FOUND"`、`data.reason` 给出**收到的原字符串**（便于定位是谁在调不存在的 op） |
+| **不许假成功** | 三种写法一律禁止：① 返回 `{"result":{}}`；② 把未知 method 当成 `exec` 执行；③ 靠 `match` 的默认分支吞掉。**"没实现"与"实现了但没效果"必须可区分**——否则适配器会把"后端还没做"误判成"调用成功但结果为空"，然后拿着空结果继续往下跑 |
+| `method` 大小写敏感 | `Exec` ≠ `exec`。别用大小写不敏感去"容错"，那会让 typo 静默变成另一种语义 |
+| 未实现的方法也算未知 | M1-T0 阶段 `session.*` / `fs.*` 尚未实现（见 §2.1 末的「M1-T0 阶段的实现范围」），调用它们**必须**返回 `METHOD_NOT_FOUND`，不许返回 `{"result":{}}` |
+
+**为什么这条要写进规格而不只留在测试文档**：它是"实现者最容易图省事"的地方。`match method { ... _ => Ok(json!({})) }` 这种写法能通过编译、能跑、不报错，只在集成时暴露。规格里点名禁止，比测试里断言更早生效。
 | 通知 | `<id>.chunk` | 流式分片（服务端 → 客户端，无 `id`，带 `params.req`） |
 | 通知 | `<id>.progress` | 长任务进度（预留，MVP 不发） |
 
@@ -427,7 +472,7 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 | `PATH_NOT_ALLOWED` | -32004 | 路径不在 allowlist / 判定为 win32 平面 / `..` 穿出 / symlink 逃逸 | 调 `route.resolve` 看 `data.plane`；win32 平面**改用宿主原生文件 API** | 否 |
 | `SESSION_NOT_FOUND` | -32005 | `session` 不存在 / 已回收 / 属于别的连接 | `session.open` 重建，重发一次 | 1 次 |
 | `INTEROP_BLOCKED` | -32006 | 试图执行 Windows 二进制，或访问 `/mnt/*` | 改用发行版内原生工具；**这是设计意图不是故障** | 否 |
-| `PAYLOAD_TOO_LARGE` | -32007 | 单帧 > 16 MiB，或内联字段超阈值，或 `argv`/`env` 超 §2.2 上限。`reason`: `frame` / `field` / `argv_len` / `argv_count` / `argv_total` / `env_count` | 改走分片（`fs.read` 的 offset/length、`fs.write` 的 stream）或缩小参数 | 否 |
+| `PAYLOAD_TOO_LARGE` | -32007 | 单帧 > 16 MiB（`reason:"frame"`）；JSON 嵌套深度 > 64（`reason:"depth"`，§1.4.1）；或内联字段超阈值、`argv`/`env` 超 §2.2 上限（`reason:"field"` / `"argv_len"` / `"argv_count"` / `"argv_total"` / `"env_count"`） | 字节数超限→改走分片；深度超限→改适配器 schema（几乎总是调用方 bug）；参数超限→缩小参数 | 否 |
 | `UNSUPPORTED` | -32008 | `tty:true`、`recursive+max_depth>1`（MVP 未实现项） | 读 `hello.capabilities`，走替代路径 | 否 |
 | `IO_ERROR` | -32009 | 权限不足 / 磁盘满 / `etag_mismatch` / 目标非普通文件 | 看 `data.reason`；`etag_mismatch` 应重读后重写 | 视 reason |
 | `PROTOCOL_VERSION_MISMATCH` | -32010 | `hello.proto` 主版本不符 | 升级适配器或后端；**不得继续** | 否 |
