@@ -58,7 +58,7 @@
  └────────────────────────────────────┼────────────────────────────────────┘
                                       │  ◄── WSL2 VM 边界（virtio / hvsocket）
  ┌────────────────────────────────────┼────────────────────────────────────┐
- │ 发行版 (Ubuntu 22.04/24.04 …)       ▼                                    │
+ │ 发行版 (Ubuntu-24.04，本机实测)      ▼                                    │
  │                          ┌────────────────────────────┐                  │
  │                          │ 后端 backend (常驻)         │ (4) 唯一执行者    │
  │                          │ · session 状态机            │                  │
@@ -152,13 +152,13 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 → {"jsonrpc":"2.0","id":0,"method":"hello","params":{
      "proto":"wslbridge/1",
      "client":{"name":"workbuddy","version":"1.0.0"},
-     "distro":"Ubuntu-22.04",
+     "distro":"Ubuntu-24.04",
      "capabilities":["chunked","openat2"]
    }}
 ← {"jsonrpc":"2.0","id":0,"result":{
      "proto":"wslbridge/1",
      "backend":{"version":"0.1.0","build":"<git-sha>"},
-     "distro":{"name":"Ubuntu-22.04","kernel":"待 M0 实测采集","userns":true},
+     "distro":{"name":"Ubuntu-24.04","kernel":"待 M0 实测采集","userns":true},
      "sandbox":{"level":"full","bwrap_version":"待 M0 实测采集"},
      "limits":{"max_frame_bytes":16777216,"max_inflight_ops":8,
                "max_sessions":64,"default_timeout_ms":120000}
@@ -336,16 +336,16 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 ### 2.6 `route.resolve`
 
 ```json
-{"path":"\\\\wsl.localhost\\Ubuntu-22.04\\home\\u\\proj\\a.rs",
+{"path":"\\\\wsl.localhost\\Ubuntu-24.04\\home\\u\\proj\\a.rs",
  "cwd":null, "must_exist":false}
 ```
 
 ```json
 {
   "plane":"distro",                       // "distro"|"win32"|"denied"
-  "distro":"Ubuntu-22.04",                // plane=distro 时
+  "distro":"Ubuntu-24.04",                // plane=distro 时
   "distro_path":"/home/u/proj/a.rs",      // plane=distro 时
-  "win32_path":"\\\\wsl.localhost\\Ubuntu-22.04\\home\\u\\proj\\a.rs", // plane=win32 时
+  "win32_path":"\\\\wsl.localhost\\Ubuntu-24.04\\home\\u\\proj\\a.rs", // plane=win32 时
   "normalized":true,
   "inside_allowlist":true,
   "exists":null,                          // must_exist=false 时不探测
@@ -373,7 +373,7 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 | `METHOD_NOT_FOUND` | -32601 | 未知 `method` | 降级到 `hello.capabilities` 里的能力集 | 否 |
 | `INVALID_PARAMS` | -32602 | 参数 schema 不符 | 修适配器；`data.detail` 指名哪个字段 | 否 |
 | `INTERNAL` | -32603 | 后端未预期错误 | 上报 + 带 `data.trace_id`；**不要盲目重试** | 视情况 |
-| `SPAWN_FAILED` | -32000 | `wsl.exe` 起不来 / 后端二进制不可执行 / fork 失败 | 检查发行版是否已安装、二进制权限；**重试 1 次后放弃** | 1 次 |
+| `SPAWN_FAILED` | -32000 | `wsl.exe` 起不来 / 后端二进制不可执行 / fork 失败；或连接被意外关闭（`reason:"session_lost"`，由适配器合成，见下方第 5 条） | 检查发行版是否已安装、二进制权限；`session_lost` 时重建会话后重发一次；**重试 1 次后放弃** | 1 次 |
 | `TIMEOUT` | -32001 | **后端自身**产不出结果（收集阶段卡死 / 帧写出超时 / fs op 超 30 s）。**命令自己超时不算**，那走 `exec` 结果的 `timed_out:true` | 见 §2.2「超时的语义归属」；fs op 可重试 | 是（fs 只读） |
 | `SANDBOX_UNAVAILABLE` | -32002 | §3.3 三条判定任一成立 | **停止一切 exec**，向用户报"沙箱不可用"；不得自行降级裸跑 | 否（需人修环境） |
 | `BWRAP_MISSING` | -32003 | `bwrap` 二进制不存在 / 不可执行 / 版本过低 | 提示 `apt install bubblewrap`；**同上不得降级** | 否 |
@@ -412,6 +412,7 @@ QA 提出了一套更细的 `WB-ERR`（16 个），其中 4 个与本节冲突�
 | `SANDBOX_UNAVAILABLE` | `SANDBOX_UNAVAILABLE` | `bwrap_selfcheck_failed` | 同名 |
 | `SANDBOX_START_FAILED` | `SANDBOX_UNAVAILABLE` | `bwrap_start_failed` | F2 判定 |
 | `SANDBOX_ESCAPE_DETECTED` | `SANDBOX_UNAVAILABLE` | `escape_assertion_failed` | F3 判定；`detail.failed_assert` 给 A1–A9 的编号 |
+| `SANDBOX_USERNS_UNAVAILABLE`（本文件新增） | `SANDBOX_UNAVAILABLE` | `userns_unavailable` | F2 判定：bwrap 存在但真的建不出 user ns（AppArmor 拦截、或 `uid_map` 恒等映射两种情形） |
 | `INTEROP_ENABLED` | `SANDBOX_UNAVAILABLE` | `interop_residual` | 检出 interop 残留（4 形态）→ 按 F3 处理，全停 |
 | `PATH_OUT_OF_ROOT` | `PATH_NOT_ALLOWED` | `outside_allowlist` | R1/R2/R6/R7 |
 | `PATH_SYMLINK_ESCAPE` | `PATH_NOT_ALLOWED` | `symlink_escape` | R3；`openat2` 返回 `EXDEV` |
@@ -972,10 +973,10 @@ _danger_unsafe_no_sandbox = []   # 仅用于反作弊测试，绝不出现在发
 
 | # | `p` 形态 | 例子 | 判定 | 归一化动作 |
 |---|---|---|---|---|
-| 1 | `\\wsl.localhost\<distro>\<rest>` | `\\wsl.localhost\Ubuntu-22.04\home\u\a.rs` | `distro`，仅当 `<distro>` 匹配本后端绑定的发行版 | host 段大小写不敏感比较；`\rest` → `/rest`；`\` → `/` |
-| 2 | `\\wsl$\<distro>\<rest>` | `\\wsl$\Ubuntu-22.04\home\u` | 同 #1（旧写法） | 同 #1 |
+| 1 | `\\wsl.localhost\<distro>\<rest>` | `\\wsl.localhost\Ubuntu-24.04\home\u\a.rs` | `distro`，仅当 `<distro>` 匹配本后端绑定的发行版 | host 段大小写不敏感比较；`\rest` → `/rest`；`\` → `/` |
+| 2 | `\\wsl$\<distro>\<rest>` | `\\wsl$\Ubuntu-24.04\home\u` | 同 #1（旧写法） | 同 #1 |
 | 3 | `\\wsl.localhost\<other>\...` | `\\wsl.localhost\Debian\home` | **`denied`**（`reason:"other_distro"`） | — |
-| 4 | `\\?\UNC\wsl.localhost\...` | `\\?\UNC\wsl.localhost\Ubuntu-22.04\...` | 剥 `\\?\UNC\` 后按 #1 | 剥前缀 |
+| 4 | `\\?\UNC\wsl.localhost\...` | `\\?\UNC\wsl.localhost\Ubuntu-24.04\...` | 剥 `\\?\UNC\` 后按 #1 | 剥前缀 |
 | 5 | `\\?\X:\...` | `\\?\C:\proj` | 剥 `\\?\` 后按 #6 | 剥前缀 |
 | 6 | `<盘符>:\...` 或 `<盘符>:/...` | `C:\proj\a.rs`、`D:/x` | **`win32`** | 原样（大小写保留） |
 | 7 | `\\<host>\<share>\...`，host 非 wsl | `\\nas\share\x` | **`denied`**（`reason:"unc_unsupported"`） | — |
@@ -1080,7 +1081,7 @@ fn route(p: &str, cwd: Option<&str>, bound_distro: &str, policy: &Policy)
 | R1 | `/home/u/proj` | `../../etc/passwd` | `PATH_NOT_ALLOWED`（词法折叠到 `/etc/passwd`，不在 roots） |
 | R2 | `/home/u` | `proj/../../etc/shadow` | `PATH_NOT_ALLOWED` |
 | R3 | `/home/u/proj` | `/home/u/proj/link`（link → `/etc`） | `PATH_NOT_ALLOWED`（`EXDEV` → `symlink_escape`） |
-| R4 | — | `\\wsl.localhost\Ubuntu-22.04\..\..\Windows\System32\cmd.exe` | `PATH_NOT_ALLOWED`（折叠为 `/Windows/System32/cmd.exe`，不在 roots） |
+| R4 | — | `\\wsl.localhost\Ubuntu-24.04\..\..\Windows\System32\cmd.exe` | `PATH_NOT_ALLOWED`（折叠为 `/Windows/System32/cmd.exe`，不在 roots） |
 | R5 | — | `\\wsl.localhost\Debian\home\u`（绑定的是 Ubuntu） | `denied / other_distro` |
 | R6 | `/home/u/proj` | `./a/../../../../b` | `PATH_NOT_ALLOWED`（`..` 越根直接拒绝） |
 | R7 | `/home/u/proj` | `/home/u/proj/x/../../../etc/passwd` | `PATH_NOT_ALLOWED` |
@@ -1094,7 +1095,7 @@ fn route(p: &str, cwd: Option<&str>, bound_distro: &str, policy: &Policy)
 | 对象 | 规则 | 理由 |
 |---|---|---|
 | UNC host 段（`wsl.localhost` / `wsl$`） | **大小写不敏感** | Windows 侧解析，天然不敏感 |
-| 发行版名（`Ubuntu-22.04`） | **大小写不敏感**（WSL 自身如此） | 否则用户写 `ubuntu-22.04` 就失败 |
+| 发行版名（`Ubuntu-24.04`） | **大小写不敏感**（WSL 自身如此） | 否则用户写 `ubuntu-24.04` 就失败 |
 | distro 平面内的路径 | **完全大小写敏感，绝不折叠** | Linux 语义；折叠会打开"`/etc` vs `/ETC`"之类的绕过面 |
 | win32 平面内的路径 | 保留原样；比较由宿主用 `OrdinalIgnoreCase` | 后端不碰 win32 路径 |
 | 路径字符串整体 | **不做 NFC/NFD 规范化** | 规范化会改变字节序列，可能指向不同文件（macOS 的老坑，Linux 上同样存在 NFD 文件名） |
@@ -1254,17 +1255,17 @@ M2 退出前必须在**真机**（Windows + 至少一个 WSL 发行版）上按�
 ```bash
 # ---- 准备 ----
 # 1) 后端二进制就位
-wsl.exe -d Ubuntu-22.04 --exec /usr/local/bin/wslbridge --version
+wsl.exe -d Ubuntu-24.04 --exec /usr/local/bin/wslbridge --version
 # 期望：打印版本 + git sha，退出 0
 
 # ---- 核心成功流 ----
 # 2) 握手
-printf '%s\n' '{"jsonrpc":"2.0","id":0,"method":"hello","params":{"proto":"wslbridge/1","client":{"name":"e2e","version":"0"},"distro":"Ubuntu-22.04","capabilities":["chunked"]}}' \
-  | wsl.exe -d Ubuntu-22.04 --exec /usr/local/bin/wslbridge --stdio
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"method":"hello","params":{"proto":"wslbridge/1","client":{"name":"e2e","version":"0"},"distro":"Ubuntu-24.04","capabilities":["chunked"]}}' \
+  | wsl.exe -d Ubuntu-24.04 --exec /usr/local/bin/wslbridge --stdio
 # 期望：sandbox.level == "full"，sandbox.bwrap_version 非空
 
 # 3) route.resolve 四个平面
-#    \\wsl.localhost\Ubuntu-22.04\home\u\a  → distro
+#    \\wsl.localhost\Ubuntu-24.04\home\u\a  → distro
 #    C:\proj\a                             → win32
 #    \\wsl.localhost\Debian\home           → denied/other_distro
 #    ../../etc/passwd (cwd=/home/u/proj)   → denied/outside_allowlist
@@ -1322,7 +1323,16 @@ printf '%s\n' '{"jsonrpc":"2.0","id":0,"method":"hello","params":{"proto":"wslbr
 #     期望：stdout 最后一行 "PROBE_OK"，退出 0
 ```
 
-**同时必须附一份真机矩阵记录**（`docs/09-M0-量测报告.md` 的附录）：发行版 × 内核版本 × bwrap 版本 × 结果。MVP 至少要覆盖 **Ubuntu 22.04 与 Ubuntu 24.04**。
+**同时必须附一份真机矩阵记录**（`docs/09-M0-量测报告.md` 的附录）：发行版 × 内核版本 × bwrap 版本 × 结果。
+
+**本机实测只有 Ubuntu-24.04 一个发行版**（BasePath `C://WSL//`，`/etc/wsl.conf` 为 `[boot] systemd=true` + `[user] default=aries`，`/usr/bin/bwrap` 72160 字节 2024-09-24 构建，`newuidmap` 缺失，发行版内无 rust 工具链）。因此：
+
+| 发行版 | 状态 | 说明 |
+|---|---|---|
+| Ubuntu-24.04 | **已验证**（M2 唯一必跑格） | 本机唯一发行版 |
+| 其余 5 个 | `blocked: 需用户加装` | **不许用容器替代**：容器内 binfmt 注册形态、AppArmor profile、`/init` 存在性、nested userns 全与 WSL 不同，A5 在容器里测出的结果与 WSL 无对应关系 |
+
+README 的支持矩阵照抄这张表，**不许写"支持主流发行版"**。
 
 ---
 
