@@ -128,7 +128,8 @@ function Invoke-WslText([string]$bashScript) {
 }
 
 $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-$winHitsRaw = (& $cmdExe /c 'findstr /s /m /c:MARKER_7f3a *.txt 2>nul | find /c /v ""' 2>&1 | Out-String)
+# 必须在夹具目录里跑：否则 findstr 会从当前目录递归，命中数不可比（实测 4003 vs 2000）
+$winHitsRaw = (& $cmdExe /c "cd /d `"$winRepo`" && findstr /s /m /c:MARKER_7f3a *.txt 2>nul | find /c /v `"`"" 2>&1 | Out-String)
 $ErrorActionPreference = $prev
 $linHitsRaw = Invoke-WslText 'cd "$HOME/l4repo" && grep -rl --binary-files=without-match MARKER_7f3a --include="*.txt" . 2>/dev/null | wc -l'
 
@@ -142,13 +143,16 @@ if (-not $grepOk) {
 }
 
 $cases = @(
-    @{ Name='list';   Desc='递归枚举小文件';      WinInner='dir /s /b /a-d *.txt';           Lin='cd "$HOME/l4repo" && find . -type f -name "*.txt" | wc -l' }
-    @{ Name='gitst';  Desc='git status（干净树）'; WinInner='git status --porcelain';        Lin='cd "$HOME/l4repo" && git status --porcelain | wc -l' }
-    @{ Name='gitlog'; Desc='git rev-list --count'; WinInner='git rev-list --count HEAD';     Lin='cd "$HOME/l4repo" && git rev-list --count HEAD' }
-    @{ Name='tar';    Desc='打包整个目录';        WinInner='tar.exe -cf out.tar .';           Lin='cd "$HOME/l4repo" && tar -cf "$HOME/l4out.tar" .' }
+    # Awrap 与 WinInner 分开：`dir` 在 PowerShell 里是 Get-ChildItem 的别名，
+    # 直接用 `-Command "dir /s /b /a-d"` 会报错（实测 A 臂 20/20 失败、被整体剔除）。
+    # 所以 A 臂必须显式 `cmd.exe /c ...`，其余外部命令（git/tar）可直接跑。
+    @{ Name='list';   Desc='递归枚举小文件';      WinInner='dir /s /b /a-d *.txt';           Awrap='cmd.exe /c dir /s /b /a-d *.txt';  Lin='cd "$HOME/l4repo" && find . -type f -name "*.txt" | wc -l' }
+    @{ Name='gitst';  Desc='git status（干净树）'; WinInner='git status --porcelain';        Awrap='git status --porcelain';           Lin='cd "$HOME/l4repo" && git status --porcelain | wc -l' }
+    @{ Name='gitlog'; Desc='git rev-list --count'; WinInner='git rev-list --count HEAD';     Awrap='git rev-list --count HEAD';        Lin='cd "$HOME/l4repo" && git rev-list --count HEAD' }
+    @{ Name='tar';    Desc='打包整个目录';        WinInner='tar.exe -cf out.tar .';           Awrap='tar.exe -cf out.tar .';            Lin='cd "$HOME/l4repo" && tar -cf "$HOME/l4out.tar" .' }
 )
 if ($grepOk) {
-    $cases += @{ Name='grep'; Desc='全仓递归搜索'; WinInner='findstr /s /m /c:MARKER_7f3a *.txt'; Lin='cd "$HOME/l4repo" && grep -rl --binary-files=without-match MARKER_7f3a --include="*.txt" .' }
+    $cases += @{ Name='grep'; Desc='全仓递归搜索'; WinInner='findstr /s /m /c:MARKER_7f3a *.txt'; Awrap='findstr /s /m /c:MARKER_7f3a *.txt'; Lin='cd "$HOME/l4repo" && grep -rl --binary-files=without-match MARKER_7f3a --include="*.txt" .' }
 }
 
 function Percentile($arr, $p) {
@@ -208,7 +212,7 @@ foreach ($c in $cases) {
     for ($i = 0; $i -lt ($N + $Warm); $i++) {
         $rC = Invoke-One -File $wslExe  -ArgsStr "-d $Distro -- bash -lc `"$($c.Lin)`"" -WorkDir $null
         $rB = Invoke-One -File $cmdExe  -ArgsStr "/c `"$($c.WinInner)`"" -WorkDir $winRepo
-        $rA = Invoke-One -File $pwshExe -ArgsStr "-NoLogo -NoProfile -Command `"$($c.WinInner)`"" -WorkDir $winRepo
+        $rA = Invoke-One -File $pwshExe -ArgsStr "-NoLogo -NoProfile -Command `"$($c.Awrap)`"" -WorkDir $winRepo
         if ($i -lt $Warm) { continue }
         foreach ($pair in @(@('A_wrap',$rA), @('B_direct',$rB), @('C_wsl',$rC))) {
             $arm = $pair[0]; $r = $pair[1]
