@@ -70,6 +70,15 @@ THR = {
     "fail_rate_max": 0.005,
     "noise": 0.05,
     "backend_max": 50.0,       # M2 才生效
+    # ── L4（真实工作负载）独立阈值。语义不同：L1–L3 比"创建进程的代价"，
+    #    L4 比"做一件真事的代价"，所以不许套用上面的判据。
+    "l4_n_min": 20,            # 探索性下限；<100 一律不许对外引用"提速"
+    "l4_citable_n": 100,       # 可对外引用的最低样本量
+    "l4_win": 0.80,            # C/B ≤ 0.80 → 该条算赢
+    "l4_lose": 1.25,           # C/B ≥ 1.25 → 该条算输
+    "l4_great": 0.60,          # 至少要有一条实质改善（≤0.60）
+    "l4_veto": 1.50,           # 任一条 ≥1.50 → 否决 PROMISING（场景分裂）
+    "l4_min_wins": 3,          # 至少 3 条赢
 }
 
 ARM_ALIAS = {
@@ -82,6 +91,10 @@ ARM_LABEL = {"A": "A_wrap", "B": "B_direct", "C": "C_wsl", "D": "D_backend"}
 PATHS = ("A", "B", "C", "D")
 DECISION_ARMS = ("A", "B", "C")          # M0 判定只需这三臂
 PAYLOADS = ("L1", "L2", "L3")
+# L4 = 真实工作负载，payload 用命令 id。臂语义相同（A_wrap/B_direct/C_wsl），
+# 但判据不同 —— 走 judge_l4()，不许套 L1–L3 的 Δ_wrap/Δ_wsl。
+L4_PAYLOADS = ("list", "grep", "gitst", "gitlog", "tar", "python")
+ALL_PAYLOADS = PAYLOADS + L4_PAYLOADS
 SKIP_TOKENS = {"skipped", "skip", "n/a", "na", "", "none", "null"}
 
 
@@ -137,15 +150,22 @@ def norm_row(d):
         ms = float(ms_raw)
     except (TypeError, ValueError):
         return None, f"ms 不是数字：{ms_raw!r}", False
-    payload = str(d.get("payload") or "").strip().upper()
-    if payload not in PAYLOADS:
-        return None, f"payload 非法：{payload!r}", False
+    raw_payload = str(d.get("payload") or "").strip()
+    payload = raw_payload.upper() if raw_payload.upper() in PAYLOADS else raw_payload.lower()
+    if payload in PAYLOADS:
+        pset = "l1l3"
+    elif payload in L4_PAYLOADS:
+        pset = "l4"
+    else:
+        return None, (f"payload 非法：{raw_payload!r}"
+                      f"（L1–L3 或 L4 的 {list(L4_PAYLOADS)}）"), False
     try:
         exit_code = int(d.get("exit") or 0)
     except (TypeError, ValueError):
         exit_code = 0
     warm = str(d.get("warm", "true")).strip().lower() not in ("false", "0", "no")
-    return {"arm": arm, "payload": payload, "block": str(d.get("block") or ""),
+    return {"arm": arm, "payload": payload, "set": pset,
+            "block": str(d.get("block") or ""),
             "warm": warm, "ms": ms, "exit": exit_code}, None, False
 
 
@@ -270,6 +290,57 @@ def judge(desc, fail_rates, skipped, warm_false_only=()):
     return out, worst
 
 
+def judge_l4(desc, fail_rates, warm_false_only=(), thr=None):
+    """L4 判定：只算 C/B 比值，不掺 Δ_wrap/Δ_wsl。
+
+    判定链（全部满足才 PROMISING）：
+      ① 赢的条数 ≥ l4_min_wins，且每条赢的 C/B ≤ l4_win；
+      ② 至少一条实质改善（C/B ≤ l4_great）；
+      ③ 没有任何一条 C/B ≥ l4_veto（否则是"场景分裂"，不是普遍收益）。
+    N < l4_citable_n 时结论前缀 EXPLORATORY：**不许对外引用"提速"**。
+    """
+    t = dict(THR if thr is None else thr)
+    rows, wins, loses = [], 0, 0
+    for payload in L4_PAYLOADS:
+        b = desc.get(("B", payload, True), {})
+        c = desc.get(("C", payload, True), {})
+        if (("B", payload) in warm_false_only) or (("C", payload) in warm_false_only):
+            rows.append({"payload": payload, "verdict": "ALL_ROWS_WARM_FALSE",
+                         "detail": "warm 全为 false，列语义可能写反"})
+            continue
+        if b.get("n", 0) < t["l4_n_min"] or c.get("n", 0) < t["l4_n_min"]:
+            rows.append({"payload": payload, "verdict": "SAMPLE_INSUFFICIENT",
+                         "detail": f"B/C 各需 ≥{t['l4_n_min']}：B={b.get('n',0)} C={c.get('n',0)}"})
+            continue
+        ratio = c["p50"] / b["p50"] if b["p50"] else float("nan")
+        if ratio <= t["l4_win"]:
+            v = "WIN"
+            wins += 1
+        elif ratio >= t["l4_lose"]:
+            v = "LOSE"
+            loses += 1
+        else:
+            v = "FLAT"
+        rows.append({"payload": payload, "verdict": v,
+                     "c_over_b": round(ratio, 3),
+                     "B_p50": b["p50"], "C_p50": c["p50"],
+                     "B_n": b.get("n", 0), "C_n": c.get("n", 0),
+                     "fail_rate_C": round(fail_rates.get(("C", payload, True), 0.0), 5)})
+
+    judged = [r for r in rows if r["verdict"] in ("WIN", "LOSE", "FLAT")]
+    n_min = min([r["B_n"] for r in judged] + [r["C_n"] for r in judged]) if judged else 0
+    great = any(r["c_over_b"] <= t["l4_great"] for r in judged)
+    veto = any(r["c_over_b"] >= t["l4_veto"] for r in judged)
+    ok = (wins >= t["l4_min_wins"]) and great and not veto and bool(judged)
+    verdict = "PROMISING" if ok else ("NOT_WORTH_IT" if judged else "INCONCLUSIVE")
+    if verdict == "PROMISING" and n_min < t["l4_citable_n"]:
+        verdict = "EXPLORATORY_PROMISING"     # 方向对，但不许对外引用"提速"
+    return {"rows": rows, "wins": wins, "loses": loses,
+            "great_present": great, "veto_hit": veto,
+            "n_min": n_min, "citable": n_min >= t["l4_citable_n"],
+            "verdict": verdict, "thresholds": {k: v for k, v in t.items() if k.startswith("l4_")}}
+
+
 def analyze(raw: Path, env: Path):
     env_data, problems = load_env(env)
     rows, errs, skipped = load_rows(raw)
@@ -277,6 +348,9 @@ def analyze(raw: Path, env: Path):
     if not rows:
         problems.append("基线数据无任何有效样本")
 
+    # 硬规则（§6.8）：**非 0 退出不进分位数**。它们只计数、单列，绝不混进 p50。
+    # 2026-12-05 就因为把 exit=1 的样本算进 p50，表格上出现了一个漂亮但无效的
+    # `L2 A_wrap 308.6ms` —— 这是那一轮唯一的假数据来源。
     buckets, fails = {}, {}
     for r in rows:
         k = (r["arm"], r["payload"], r["warm"])
@@ -301,6 +375,10 @@ def analyze(raw: Path, env: Path):
             "此处多半是把这一列读反了（读反只会静默丢数据，不会报错）。"
             "建议上游把列名改成 post_warmup，用名字防误读。")
     verdicts, overall = judge(desc, fail_rates, skipped, warm_false_only)
+
+    l4 = None
+    if any(r["set"] == "l4" for r in rows):
+        l4 = judge_l4(desc, fail_rates, warm_false_only)
 
     noise = []
     by_block = {}
@@ -328,6 +406,10 @@ def analyze(raw: Path, env: Path):
             "fail_rates": {"|".join([ARM_LABEL.get(k[0], k[0])] + list(map(str, k[1:]))): round(v, 5)
                            for k, v in fail_rates.items()},
             "verdicts": verdicts, "overall": overall,
+            "l4": l4,
+            "excluded_nonzero_exit": {"|".join([ARM_LABEL.get(k[0], k[0]),
+                                                str(k[1]), str(k[2])]): v
+                                      for k, v in sorted(fails.items())},
             "noise_blocks": noise, "problems": problems, "thresholds": THR}
 
 
@@ -368,6 +450,31 @@ def report(res, as_json=False):
               f"{int(THR['noise']*100)}% → 该时段作废重跑")
         for x in res["noise_blocks"][:5]:
             print(f"  · {x['group']} block {x['blocks']} p50={x['p50']} 差={x['rel_diff']}")
+    if res.get("excluded_nonzero_exit"):
+        print(f"\n排除的样本（非 0 退出，不进分位数）："
+              f"{res['excluded_nonzero_exit']}")
+
+    l4 = res.get("l4")
+    if l4:
+        print("\n" + "=" * 100)
+        print("L4 真实工作负载（独立判据：只算 C/B 比值，不掺 Δ_wrap/Δ_wsl）")
+        print("-" * 100)
+        print(f"{'payload':<12}{'B_p50':>10}{'C_p50':>10}{'C/B':>8}  verdict")
+        for r in l4["rows"]:
+            if "c_over_b" in r:
+                print(f"{r['payload']:<12}{r['B_p50']:>10}{r['C_p50']:>10}"
+                      f"{r['c_over_b']:>8}  {r['verdict']}")
+            else:
+                print(f"{r['payload']:<12}{'-':>10}{'-':>10}{'-':>8}  {r['verdict']}")
+        print(f"\n赢 {l4['wins']} / 输 {l4['loses']} · 实质改善(≤{l4['thresholds']['l4_great']})="
+              f"{l4['great_present']} · 否决(≥{l4['thresholds']['l4_veto']})={l4['veto_hit']} · "
+              f"最小 N={l4['n_min']}")
+        print(f"L4 结论：{l4['verdict']}")
+        if not l4["citable"]:
+            print(f"** 探索性结论：N={l4['n_min']} < {l4['thresholds']['l4_citable_n']}，"
+                  "不许对外引用「提速」，也不许单独引用某一条的最好成绩。")
+        print("=" * 100)
+
     print(f"\n总体结论：{res['overall']}")
     print("（Δ 均为 p50 差值；判据阈值见 §6.7，属判据参数不属测量结果）")
 
@@ -449,6 +556,44 @@ def selftest():
         else:
             print("  ok  非法 ms 被报出")
 
+        # L4：六条命令 id 必须被接收，且走独立判据（不掺 Δ_wrap）
+        def l4_csv(path, ratios, n=20):
+            with path.open("w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["arm", "payload", "block", "warm", "ms", "exit"])
+                for pl, ratio in ratios.items():
+                    for i in range(n):
+                        w.writerow(["B_direct", pl, i // 5 + 1, "true", 100.0 + (i % 5), 0])
+                        w.writerow(["C_wsl", pl, i // 5 + 1, "true", 100.0 * ratio + (i % 5), 0])
+            return path
+
+        win_ratios = {"list": 0.50, "grep": 0.60, "gitst": 0.70,
+                      "gitlog": 0.75, "tar": 1.20, "python": 0.90}
+        p4 = l4_csv(root / "l4.csv", win_ratios)
+        r4 = analyze(p4, root / "env.json")
+        got = (r4.get("l4") or {}).get("verdict")
+        if got != "EXPLORATORY_PROMISING":
+            fails.append(f"L4 探索性判定错：{got}（期望 EXPLORATORY_PROMISING）")
+        elif (r4["l4"]["wins"], r4["l4"]["n_min"]) != (4, 20):
+            fails.append(f"L4 计数错：wins={r4['l4']['wins']} n_min={r4['l4']['n_min']}")
+        else:
+            print("  ok  L4 六命令 id 被接收，4 赢→EXPLORATORY_PROMISING（N=20 不可引用）")
+
+        p4b = l4_csv(root / "l4b.csv", win_ratios, n=120)
+        got_b = (analyze(p4b, root / "env.json").get("l4") or {}).get("verdict")
+        if got_b != "PROMISING":
+            fails.append(f"L4 N≥100 应可引用：{got_b}")
+        else:
+            print("  ok  L4 N=120 → PROMISING（可引用）")
+
+        veto_ratios = dict(win_ratios, tar=2.00)
+        got_v = (analyze(l4_csv(root / "l4v.csv", veto_ratios, n=120),
+                         root / "env.json").get("l4") or {}).get("verdict")
+        if got_v != "NOT_WORTH_IT":
+            fails.append(f"L4 否决条款未生效：{got_v}")
+        else:
+            print("  ok  L4 任一条 ≥1.50 → 否决（场景分裂不算普遍收益）")
+
         alt = root / "alt.csv"
         alt.write_text("arm,payload,block,warm,ms,exit\n"
                        "a_wrap,L1,1,TRUE,100,0\nB_DIRECT,L1,1,true,50,0\nc,L1,1,true,10,0\n",
@@ -475,10 +620,17 @@ def main(argv=None):
     ap.add_argument("--env", default=None, help="env.json（默认与 raw 同目录）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--l4-win", type=float, default=THR["l4_win"])
+    ap.add_argument("--l4-lose", type=float, default=THR["l4_lose"])
+    ap.add_argument("--l4-great", type=float, default=THR["l4_great"])
+    ap.add_argument("--l4-veto", type=float, default=THR["l4_veto"])
+    ap.add_argument("--l4-min-wins", type=int, default=THR["l4_min_wins"])
     a = ap.parse_args(argv)
 
     if a.selftest:
         return selftest()
+    THR.update({"l4_win": a.l4_win, "l4_lose": a.l4_lose, "l4_great": a.l4_great,
+                "l4_veto": a.l4_veto, "l4_min_wins": a.l4_min_wins})
     if not a.raw:
         ap.error("--raw 必填（或用 --selftest）")
     raw = Path(a.raw)
@@ -490,8 +642,12 @@ def main(argv=None):
     report(res, as_json=a.json)
     if res["problems"]:
         return 2
-    if res["overall"] == "SAMPLE_INSUFFICIENT":
-        print("\n样本不足，拒绝出结论（§6.3 要求每臂每载荷 ≥200 有效样本）。", file=sys.stderr)
+    l4 = res.get("l4")
+    l4_ok = bool(l4) and l4["verdict"] in ("PROMISING", "EXPLORATORY_PROMISING",
+                                           "NOT_WORTH_IT", "INCONCLUSIVE")
+    if res["overall"] == "SAMPLE_INSUFFICIENT" and not l4_ok:
+        print("\n样本不足，拒绝出结论（§6.3 要求每臂每载荷 ≥200 有效样本；"
+              "L4 另需 ≥20/≥100）。", file=sys.stderr)
         return 2
     return 0
 

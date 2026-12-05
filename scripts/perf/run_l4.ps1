@@ -1,20 +1,25 @@
 ﻿# run_l4.ps1 — L4 真实工作负载对照（决定「提速」卖点存亡）
 #
 # 为什么需要这一轮：
-#   M0 只测了「进程创建开销」：直连 16.5ms、走 WSL 75.4ms、现状包装 152.5ms。
-#   结论是「迁到 Linux 在进程开销维度是负的」。但真实卡顿往往不在进程创建，
-#   而在文件系统与杀毒扫描层（NTFS + Defender 实时扫描 vs ext4）。
-#   这一层 M0 完全没测 —— 所以现在既不能宣布项目值得做，也不能宣布该停。
+#   M0 只测「进程创建开销」：直连 16.5ms / 走 WSL 75.4ms / 现状包装 152.5ms，
+#   判 NOT_WORTH_IT。但真实卡顿往往在文件系统与杀毒扫描层（NTFS+Defender vs ext4），
+#   这一层 M0 没测 —— 所以既不能宣布值得做，也不能宣布该停。
 #
-# 公平性靠这四条：
-#   1. 两边放**等价内容**：各 2000 个 2KiB 文件 + 同样的 git 仓库 + 同样的标记串。
-#      不拿 C:\ 的仓库去比 WSL 的 /mnt/c（那是 drvfs，必然更慢，测了没意义）。
-#   2. 三臂：A 包装器→工具 / B 直连工具（Windows 侧）/ C 走 WSL（Linux 侧 ext4）。
-#   3. 非 0 退出不计入分位数（M0 踩过：exit=1 时计时很好但命令根本没跑成）。
-#   4. N 默认 20：**探索性判读**，只比量级与比值，不引用 p95。值得测再上 N=200。
+# 公平性设计（第二版，按测试评审重写）：
+#   1. 两边**等价内容**：各 2000 个 2KiB 文件（-Strong 时再加 10 个大文件）。
+#   2. git 两边来自**同一次 clone**，不是各自 init —— 否则 index 差异会混进结果。
+#   3. grep/findstr 先断言**两边命中文件数相同**，不同则本条直接不参与判定。
+#   4. `python -c pass` 已删：Windows 3.13 与发行版 python3 版本不等价，会制造假赢；
+#      且进程创建已由 M0 的 L1 覆盖。
+#   5. 非 0 退出**不进分位数**，只计数（M0 唯一的假数据来源）。
+#   6. N 默认 20：**探索性**，判定带 EXPLORATORY_ 前缀，不引用 p95，不许对外说「提速」。
 #
-# 诚实边界（会打印在结论里）：
-#   本实验比的是「把项目迁进 ext4 的最好情况」。项目若必须留在 C:\，
+# fixture 与证据分开（门禁 WB21 要求）：
+#   fixtures/L4/...   测试数据集，已 gitignore，不进版本库
+#   evidence/L4/...   只有证据：env.json + csv + summary
+#
+# 诚实边界（会打印）：
+#   比的是「把项目迁进 ext4 的最好情况」。项目若必须留在 C:\，
 #   Linux 只能经 /mnt/c（drvfs）访问，那是另一种更慢的情形，不能套用本结论。
 
 param(
@@ -22,79 +27,106 @@ param(
     [string]$Out = "",
     [int]$N = 20,
     [int]$Warm = 3,
-    [int]$FileCount = 2000
+    [int]$FileCount = 2000,
+    [switch]$Strong
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-if ([string]::IsNullOrWhiteSpace($Out)) { $Out = Join-Path $repo 'evidence\L4' }
-New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
-$winRepo = Join-Path $Out 'winrepo'
+$fixDir  = Join-Path $repo 'fixtures\L4'
+$winRepo = Join-Path $fixDir 'winrepo'
+if ([string]::IsNullOrWhiteSpace($Out)) { $Out = Join-Path $repo 'evidence\L4' }
+New-Item -ItemType Directory -Force -Path $fixDir, $Out | Out-Null
+
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
 $csvPath = Join-Path $Out "l4-$ts.csv"
 $sumPath = Join-Path $Out 'l4-summary.json'
+$envPath = Join-Path $Out 'env.json'
 
 $pwshExe = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
 if (-not $pwshExe) { $pwshExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe' }
 $cmdExe  = Join-Path $env:SystemRoot 'System32\cmd.exe'
 $wslExe  = Join-Path $env:SystemRoot 'System32\wsl.exe'
 
-# ── 1. 造等价夹具 ────────────────────────────────────────────────────
-Write-Host "[1/3] 生成夹具：$FileCount 个文件（两边等价）..." -ForegroundColor Cyan
-if (-not (Test-Path $winRepo)) { New-Item -ItemType Directory -Force -Path $winRepo | Out-Null }
+$drive = $winRepo.Substring(0,1).ToLower()
+$rest  = $winRepo.Substring(2).Replace('\','/')
+$winRepoUnix = "/mnt/$drive$rest"
 
-$marker = 'MARKER_7f3a'
-$payload = (('lorem ipsum ' * 160) + " $marker`r`n")
-$bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
-if (-not (Test-Path (Join-Path $winRepo 'd00\f0001.txt'))) {
-    for ($i = 1; $i -le $FileCount; $i++) {
-        $sub = Join-Path $winRepo ('d{0:d2}' -f ($i % 20))
+$liteCount = $FileCount
+$bigCount  = if ($Strong) { 10 } else { 0 }
+
+# ── 1. 夹具 ──────────────────────────────────────────────────────────
+Write-Host "[1/3] 夹具：$liteCount 个小文件$(if($bigCount){" + $bigCount 个大文件"})..." -ForegroundColor Cyan
+if (-not (Test-Path (Join-Path $winRepo 'd00\f00001.txt'))) {
+    $marker = 'MARKER_7f3a'
+    $payload = (('lorem ipsum ' * 160) + " $marker`r`n")
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+    for ($i = 1; $i -le $liteCount; $i++) {
+        $sub = Join-Path $winRepo ('d{0:d2}' -f ($i % 50))
         if (-not (Test-Path $sub)) { New-Item -ItemType Directory -Force -Path $sub | Out-Null }
-        [System.IO.File]::WriteAllBytes((Join-Path $sub ("f{0:d4}.txt" -f $i)), $bytes)
+        [System.IO.File]::WriteAllBytes((Join-Path $sub ("f{0:d5}.txt" -f $i)), $bytes)
     }
-    Write-Host "      Windows 侧 $FileCount 个文件完成" -ForegroundColor DarkGray
+    if ($bigCount -gt 0) {
+        $big = New-Object byte[] (5MB)
+        for ($j = 1; $j -le $bigCount; $j++) {
+            [System.IO.File]::WriteAllBytes((Join-Path $winRepo ("big{0:d2}.bin" -f $j)), $big)
+        }
+    }
+    Write-Host "      Windows 侧完成" -ForegroundColor DarkGray
 }
 
 if (-not (Test-Path (Join-Path $winRepo '.git'))) {
     & git -C $winRepo init -q 2>&1 | Out-Null
     & git -C $winRepo -c user.name=l4 -c user.email=l4@local add -A 2>&1 | Out-Null
     & git -C $winRepo -c user.name=l4 -c user.email=l4@local commit -q -m "l4 fixture" 2>&1 | Out-Null
-    Write-Host "      Windows 侧 git 仓库完成" -ForegroundColor DarkGray
 }
 
-# C:\a\b  →  /mnt/c/a/b（保留大小写，drvfs 虽不区分但保持原样更稳）
-$drive = $winRepo.Substring(0,1).ToLower()
-$rest  = $winRepo.Substring(2).Replace('\','/')
-$winRepoUnix = "/mnt/$drive$rest"
-
-# 单引号 here-string：避免 PowerShell 抢先解释 $(...) 与 $
 $setupTemplate = @'
 set -e
 rm -rf /tmp/l4repo
-mkdir -p /tmp/l4repo
-cp -a '__WINREPO__'/d* /tmp/l4repo/
-echo "linux_files=$(find /tmp/l4repo -type f | wc -l)"
-cd /tmp/l4repo
-if [ ! -d .git ]; then git init -q; git -c user.name=l4 -c user.email=l4@local add -A; git -c user.name=l4 -c user.email=l4@local commit -q -m 'l4 fixture'; fi
+git clone -q '__WINREPO__' /tmp/l4repo
+echo "linux_files=$(find /tmp/l4repo -type f -not -path '*/.git/*' | wc -l)"
+echo "linux_head=$(cd /tmp/l4repo && git rev-parse --short HEAD)"
 echo "linux_ready=1"
 '@
 $setup = $setupTemplate.Replace('__WINREPO__', $winRepoUnix)
 $r = $setup | & wsl.exe -d $Distro -- bash -l -s 2>&1
 $r | ForEach-Object { "      $_" }
-if (-not ($r -join "`n").Contains('linux_ready=1')) { throw "Linux 侧夹具准备失败，看上面输出（检查 $winRepoUnix 是否可访问）" }
+if (-not ($r -join "`n").Contains('linux_ready=1')) { throw "Linux 夹具准备失败，看上面输出" }
 
-# ── 2. 命令对照表 ───────────────────────────────────────────────────
-# WinInner: Windows 侧要执行的内部命令（B 臂直连 / A 臂再包一层包装器）
-# Lin     : Linux 侧在 /tmp/l4repo 里执行的 shell
+$envObj = [ordered]@{
+    run_id = "l4-$ts"; ts_utc = (Get-Date).ToUniversalTime().ToString('o')
+    window = "L4 真实工作负载对照（探索性）"
+    wsl = @{ distro = $Distro }
+    fixtures = @{ win = $winRepo; linux = '/tmp/l4repo'; lite_files = $liteCount; big_files = $bigCount; strong = [bool]$Strong }
+    n_per_cell = $N; warmup = $Warm
+    defender = "未做排除，保持默认（真实用户环境）"
+    search_indexer = "未关闭（真实用户环境）"
+    note = "N<100 为探索性判读，判定带 EXPLORATORY_ 前缀，不许对外引用提速"
+}
+[System.IO.File]::WriteAllText($envPath, ($envObj | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+
+# ── 2. 等价性预检 ────────────────────────────────────────────────────
+Write-Host ""
+Write-Host "[2/3] 等价性预检（两边必须做同一件事）..." -ForegroundColor Cyan
+
+$winHitsRaw = & $cmdExe /c "findstr /s /m /c:MARKER_7f3a *.txt 2>nul | find /c /v `"`"" 2>$null
+$linHitsRaw = & $wslExe -d $Distro -- bash -lc "cd /tmp/l4repo && grep -rl --binary-files=without-match MARKER_7f3a --include='*.txt' . 2>/dev/null | wc -l" 2>$null
+$winHits = ("$winHitsRaw" -replace '\s',''); $linHits = ("$linHitsRaw" -replace '\s','')
+Write-Host ("      grep 命中数：win={0} linux={1}" -f $winHits, $linHits)
+$grepOk = ($winHits -ne '' -and $winHits -eq $linHits)
+if (-not $grepOk) { Write-Host "      [WARN] 两边命中数不同 → grep 不参与判定（比的是两件不同的事）" -ForegroundColor Yellow }
+
 $cases = @(
-    @{ Name='list';   Desc='递归枚举 2000 文件'; WinInner='dir /s /b /a-d';                  Lin='cd /tmp/l4repo && find . -type f | wc -l' }
-    @{ Name='grep';   Desc='全仓递归搜索标记串'; WinInner='findstr /s /m /c:MARKER_7f3a *.*'; Lin='cd /tmp/l4repo && grep -rl MARKER_7f3a . | wc -l' }
+    @{ Name='list';   Desc='递归枚举小文件';      WinInner='dir /s /b /a-d *.txt';           Lin="cd /tmp/l4repo && find . -type f -name '*.txt' | wc -l" }
     @{ Name='gitst';  Desc='git status（干净树）'; WinInner='git status --porcelain';        Lin='cd /tmp/l4repo && git status --porcelain | wc -l' }
     @{ Name='gitlog'; Desc='git rev-list --count'; WinInner='git rev-list --count HEAD';     Lin='cd /tmp/l4repo && git rev-list --count HEAD' }
-    @{ Name='tar';    Desc='打包整个目录';       WinInner='tar.exe -cf out.tar .';            Lin='cd /tmp/l4repo && tar -cf /tmp/l4out.tar .' }
-    @{ Name='python'; Desc='解释器冷启动';       WinInner='python -c pass';                   Lin='python3 -c pass' }
+    @{ Name='tar';    Desc='打包整个目录';        WinInner='tar.exe -cf out.tar .';           Lin='cd /tmp/l4repo && tar -cf /tmp/l4out.tar .' }
 )
+if ($grepOk) {
+    $cases += @{ Name='grep'; Desc='全仓递归搜索'; WinInner='findstr /s /m /c:MARKER_7f3a *.txt'; Lin="cd /tmp/l4repo && grep -rl --binary-files=without-match MARKER_7f3a --include='*.txt' ." }
+}
 
 function Percentile($arr, $p) {
     if (-not $arr -or $arr.Count -eq 0) { return $null }
@@ -103,23 +135,34 @@ function Percentile($arr, $p) {
     return [Math]::Round($s[$idx], 1)
 }
 
+function BootstrapRatioCI($a, $b, $iters = 2000) {
+    if (-not $a -or -not $b -or $a.Count -lt 5 -or $b.Count -lt 5) { return $null }
+    $rnd = New-Object System.Random(42)
+    $ratios = New-Object System.Collections.Generic.List[double]
+    for ($k = 0; $k -lt $iters; $k++) {
+        $sa = @(); $sb = @()
+        for ($i = 0; $i -lt $a.Count; $i++) { $sa += $a[$rnd.Next($a.Count)] }
+        for ($i = 0; $i -lt $b.Count; $i++) { $sb += $b[$rnd.Next($b.Count)] }
+        $ma = ($sa | Measure-Object -Average).Average
+        $mb = ($sb | Measure-Object -Average).Average
+        if ($mb -gt 0) { $ratios.Add($ma / $mb) }
+    }
+    $s = @($ratios | Sort-Object)
+    if ($s.Count -lt 10) { return $null }
+    return @{ lo = [Math]::Round($s[[int]($s.Count * 0.025)], 2); hi = [Math]::Round($s[[int]($s.Count * 0.975)], 2) }
+}
+
 function Invoke-One {
     param([string]$File, [string]$ArgsStr, [string]$WorkDir)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $File
-    $psi.Arguments = $ArgsStr
+    $psi.FileName = $File; $psi.Arguments = $ArgsStr
     $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
     if ($WorkDir) { $psi.WorkingDirectory = $WorkDir }
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $code = -1
+    $sw = [System.Diagnostics.Stopwatch]::StartNew(); $code = -1
     try {
         $p = [System.Diagnostics.Process]::Start($psi)
-        $null = $p.StandardOutput.ReadToEnd()
-        $null = $p.StandardError.ReadToEnd()
-        $p.WaitForExit()
+        $null = $p.StandardOutput.ReadToEnd(); $null = $p.StandardError.ReadToEnd(); $p.WaitForExit()
         $code = $p.ExitCode
     } catch { $code = -2 }
     $sw.Stop()
@@ -128,7 +171,7 @@ function Invoke-One {
 
 # ── 3. 采样 ─────────────────────────────────────────────────────────
 Write-Host ""
-Write-Host "[2/3] 采样：$($cases.Count) 条命令 × 3 臂 × $N 次..." -ForegroundColor Cyan
+Write-Host "[3/3] 采样：$($cases.Count) 条 × 3 臂 × $N 次..." -ForegroundColor Cyan
 $rows = New-Object System.Collections.Generic.List[string]
 $rows.Add('arm,payload,block,warm,ms,exit')
 $result = @()
@@ -154,52 +197,61 @@ foreach ($c in $cases) {
     $bP = Percentile $armMs['B_direct'] 50
     $cP = Percentile $armMs['C_wsl'] 50
     $cob = if ($bP -and $cP) { [Math]::Round($cP / $bP, 2) } else { $null }
-    $coa = if ($aP -and $cP) { [Math]::Round($cP / $aP, 2) } else { $null }
+    $ci  = BootstrapRatioCI $armMs['C_wsl'] $armMs['B_direct']
     $result += [pscustomobject]@{
         cmd = $c.Name; desc = $c.Desc
-        a_p50 = $aP; b_p50 = $bP; c_p50 = $cP
-        c_over_b = $cob; c_over_a = $coa
+        a_p50 = $aP; b_p50 = $bP; c_p50 = $cP; c_over_b = $cob
+        ci_lo = $(if ($ci) { $ci.lo } else { $null }); ci_hi = $(if ($ci) { $ci.hi } else { $null })
         a_fail = $armFail['A_wrap']; b_fail = $armFail['B_direct']; c_fail = $armFail['C_wsl']
     }
-    Write-Host ("   A={0} B={1} C={2}  C/B={3}" -f $aP, $bP, $cP, $cob) -ForegroundColor DarkGray
+    Write-Host ("   A={0} B={1} C={2}  C/B={3} CI=[{4},{5}]" -f $aP, $bP, $cP, $cob, $(if($ci){$ci.lo}), $(if($ci){$ci.hi})) -ForegroundColor DarkGray
 }
 
 [System.IO.File]::WriteAllLines($csvPath, $rows, (New-Object System.Text.UTF8Encoding($false)))
 
-# ── 4. 结论 ─────────────────────────────────────────────────────────
+# ── 4. 判定 ─────────────────────────────────────────────────────────
 Write-Host ""
-Write-Host "[3/3] 结论" -ForegroundColor Cyan
-$result | Select-Object cmd, desc, a_p50, b_p50, c_p50, c_over_b, c_over_a, a_fail, b_fail, c_fail |
+$result | Select-Object cmd, desc, a_p50, b_p50, c_p50, c_over_b, ci_lo, ci_hi, a_fail, b_fail, c_fail |
     Format-Table -AutoSize | Out-String | Write-Host
 
-$wins = @($result | Where-Object { $_.c_over_b -ne $null -and $_.c_over_b -le 0.80 })
-$loss = @($result | Where-Object { $_.c_over_b -ne $null -and $_.c_over_b -ge 1.25 })
-$bad  = @($result | Where-Object { $_.a_fail -gt 0 -or $_.b_fail -gt 0 -or $_.c_fail -gt 0 })
+$valid = @($result | Where-Object { $_.c_over_b -ne $null -and $_.a_fail -eq 0 -and $_.b_fail -eq 0 -and $_.c_fail -eq 0 })
+$wins  = @($valid | Where-Object { $_.c_over_b -le 0.80 })
+$great = @($valid | Where-Object { $_.c_over_b -le 0.60 })
+$veto  = @($valid | Where-Object { $_.c_over_b -ge 1.50 })
+$loss  = @($valid | Where-Object { $_.c_over_b -ge 1.25 })
 
-Write-Host "Linux 明显更快（C/B ≤ 0.80）：$($wins.Count) 条 → $(($wins | ForEach-Object { $_.cmd }) -join ', ')" -ForegroundColor Green
-Write-Host "Linux 明显更慢（C/B ≥ 1.25）：$($loss.Count) 条 → $(($loss | ForEach-Object { $_.cmd }) -join ', ')" -ForegroundColor Yellow
-if ($bad.Count -gt 0) { Write-Host "有非 0 退出（该条不可信）：$(($bad | ForEach-Object { $_.cmd }) -join ', ')" -ForegroundColor Red }
+Write-Host "有效条目：$($valid.Count)/$($result.Count)（非 0 退出或数据缺失已剔除）"
+Write-Host "Linux 更快（≤0.80）：$($wins.Count) 条 → $(($wins | ForEach-Object { $_.cmd }) -join ', ')" -ForegroundColor Green
+Write-Host "显著更快（≤0.60）：$($great.Count) 条 → $(($great | ForEach-Object { $_.cmd }) -join ', ')" -ForegroundColor Green
+Write-Host "Linux 更慢（≥1.25）：$($loss.Count) 条 → $(($loss | ForEach-Object { $_.cmd }) -join ', ')" -ForegroundColor Yellow
+if ($veto.Count -gt 0) { Write-Host "否决项（≥1.50）：$(($veto | ForEach-Object { $_.cmd }) -join ', ')" -ForegroundColor Red }
 
-$verdict = if ($wins.Count -ge 3) { 'L4_PROMISING' } elseif ($loss.Count -ge 3) { 'L4_NO_SPEEDUP' } else { 'L4_INCONCLUSIVE' }
+$promising = ($wins.Count -ge 3) -and ($great.Count -ge 1) -and ($veto.Count -eq 0)
+$suffix = if ($N -lt 100) { 'EXPLORATORY_' } else { '' }
+$verdict = if ($promising) { "${suffix}PROMISING" } elseif ($loss.Count -ge 3) { 'NO_SPEEDUP' } else { 'INCONCLUSIVE' }
+
 Write-Host ""
-Write-Host "  VERDICT=$verdict" -ForegroundColor Cyan
-switch ($verdict) {
-    'L4_PROMISING'    { Write-Host "  文件/工具层存在真实收益 → 「提速」可回到卖点，但须用 N=200 正式轮确认并写明适用条件。" }
-    'L4_NO_SPEEDUP'   { Write-Host "  真实负载也没收益 → 提速卖点永久摘除，项目只剩隔离/一致性/复用（D33）。" }
-    'L4_INCONCLUSIVE' { Write-Host "  混合结果 → 逐条看：哪些命令快、哪些慢，按命令类型决定产品边界。" }
+Write-Host "  VERDICT=$verdict   (赢≥3 且 至少一条≤0.60 且 无≥1.50 → 才 PROMISING)" -ForegroundColor Cyan
+switch -Wildcard ($verdict) {
+    '*PROMISING' { Write-Host "  文件层存在真实收益 → 提速可回到卖点，但须 N=200 正式轮确认，并写明适用条件。" }
+    'NO_SPEEDUP' { Write-Host "  真实负载也无收益 → 提速卖点永久摘除，项目只剩隔离/一致性/复用（D33）。" }
+    default      { Write-Host "  混合结果 → 逐条看：哪些命令快、哪些慢，按命令类型划产品边界。" }
 }
+if ($N -lt 100) { Write-Host "  N=$N <100：探索性判读，不许对外引用提速，不许引用 p95。" -ForegroundColor Yellow }
 Write-Host ""
-Write-Host "  边界（必读）：比的是「把项目迁进 ext4 的最好情况」。项目若必须留在 C:\，" -ForegroundColor DarkGray
-Write-Host "  沙箱只能经 /mnt/c（drvfs）访问，那是另一种更慢的情形，不能套用本结论。" -ForegroundColor DarkGray
+Write-Host "  边界：比的是把项目迁进 ext4 的最好情况；项目留在 C:\ 走 /mnt/c 是另一种更慢的情形。" -ForegroundColor DarkGray
+Write-Host "  未覆盖：删除类负载（rm -rf 20000 文件）、同二进制对照。缺这两条时结论只能算方向性。" -ForegroundColor DarkGray
 Write-Host ""
-Write-Host "  探索性判读：N=$N，只比量级与比值，不引用 p95。"
 Write-Host "  产物：$csvPath"
+Write-Host "  夹具：$fixDir（已 gitignore，可整目录删除）"
 
 $summary = [ordered]@{
-    generated_at = (Get-Date).ToString('o')
-    distro = $Distro; n_per_cell = $N; warmup = $Warm; file_count = $FileCount
-    fixtured = @{ win = $winRepo; linux = '/tmp/l4repo' }
+    generated_at = (Get-Date).ToString('o'); distro = $Distro
+    n_per_cell = $N; warmup = $Warm; strong = [bool]$Strong
+    fixtures = @{ win = $winRepo; linux = '/tmp/l4repo'; lite = $liteCount; big = $bigCount }
+    grep_equivalence = @{ win_hits = $winHits; linux_hits = $linHits; passed = $grepOk }
     results = $result; verdict = $verdict
-    note = "探索性判读，不引用 p95；两边等价内容，比的是迁进 ext4 的最好情况"
+    excluded_nonzero_exit = $true
+    gaps = @('删除类负载未测', '同二进制对照未做', 'Defender/索引器保持默认未做 A/B')
 }
 [System.IO.File]::WriteAllText($sumPath, ($summary | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))

@@ -5,6 +5,8 @@ Cargo.lock.bak
 
 # 证据与产物（体积大、含本机信息）
 evidence/
+# 测试数据集（WB21：夹具不许放 evidence/，也不许进版本库）
+fixtures/
 .design/
 *.csv
 *.log

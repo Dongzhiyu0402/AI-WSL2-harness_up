@@ -63,6 +63,7 @@ RULES = {
     "WB25": ("P0", "发布产物三道锁：release 不含 _danger_，摘 bwrap 后返回 BWRAP_MISSING"),
     "WB26": ("P1", "文案门禁（= 架构师 W05）：禁四类安全措辞 + 必须有「不判断内容本身是否安全」"),
     "WB27": ("P0", "脚本编码门禁（= W07）：.ps1 必须带 BOM；.sh/.cmd/.bat 必须无 BOM"),
+    "WB28": ("P0", "L4 引用纪律：把 L4 当提速证据必须同时给出 N 与 ext4 迁移状态"),
 }
 
 SEV_ORDER = {"P0": 0, "P1": 1}
@@ -482,6 +483,7 @@ def wb21(files, root, ctx):
     if not ev.is_dir():
         return Finding("WB21", "SKIP", msg="无 evidence/ 目录（M0 尚未执行）")
     need = ["cmd.txt", "stdout.txt", "stderr.txt", "exit.txt", "result.json"]
+    case_rx = re.compile(r"^(S\d{2}|PRB-\d{2}|WB\d{2}|P\d{2})$")
     bad, checked = [], 0
     for run in sorted(p for p in ev.iterdir() if p.is_dir()):
         env = run / "env.json"
@@ -491,7 +493,16 @@ def wb21(files, root, ctx):
                 envd = json.loads(read(env) or "{}")
             except json.JSONDecodeError:
                 bad.append((env, 0, "env.json 非法 JSON"))
-        for case in sorted(p for p in run.iterdir() if p.is_dir()):
+        subdirs = sorted(p for p in run.iterdir() if p.is_dir())
+        # evidence/ 只允许两类：含 env.json 的运行目录，或形如 S01/PRB-01 的用例目录。
+        # 其余一律视为「fixture 混进了证据目录」——那会让「无证据=未通过」这条规则失去边界，
+        # 也会把几千个测试夹具塞进版本库。fixture 应放 fixtures/ 并 gitignore。
+        if not env.is_file() and not case_rx.match(run.name):
+            bad.append((run, 0,
+                        "evidence/ 下出现非证据目录（疑似 fixture，如 L4 的仓库/数据集）"
+                        " → 请移到 fixtures/ 并 gitignore；证据目录只放用例证据"))
+            continue
+        for case in subdirs:
             checked += 1
             for f in need:
                 if not (case / f).is_file():
@@ -528,11 +539,12 @@ def wb22(files, root, ctx):
 def wb23(files, root, ctx):
     """M0 四产物 + 两件脚本。少一件即 M0 判据不成立。"""
     scripts = [root / "scripts/perf/run_m0.ps1", root / "scripts/perf/run_analyze.ps1",
+               root / "scripts/perf/run_l4.ps1",
                root / "scripts/perf/analyze.py", root / "scripts/perf/selftest_contract.py"]
     miss_script = [rel(root, p) for p in scripts if not p.is_file()]
     if miss_script:
         return Finding("WB23", "SKIP", where=", ".join(miss_script),
-                       msg=f"基线脚本缺 {len(miss_script)}/4（run_m0 / run_analyze / analyze / selftest_contract） → M0 判据无来源")
+                       msg=f"基线脚本缺 {len(miss_script)}/5（run_m0 / run_analyze / run_l4 / analyze / selftest_contract） → M0 判据无来源")
 
     arts = [root / "evidence/env.json", root / "evidence/raw.jsonl",
             root / "evidence/summary.json", root / "evidence/host.txt"]
@@ -727,17 +739,65 @@ def wb27(files, root, ctx):
                    msg=f"{len(ps1)} 个 .ps1 带 BOM；{len(sh)} 个 .sh 无 BOM 且 shebang 在字节 0{tail}")
 
 
+_SPEED_WORDS = ("提速", "更快", "加速", "变快", "faster", "speedup", "提升性能")
+_N_RX = r"N\s*=\s*\d+|样本量\s*[:：]?\s*\d+|n\s*=\s*\d+"
+
+
+def wb28(files, root, ctx):
+    """L4 引用纪律：拿 L4 当「提速」证据时，必须同时给出 N 与「项目是否已迁进 ext4」。
+
+    为什么：L4 比的是「做一件真事的耗时」，而 B_direct 跑在 Windows 原生盘、C_wsl 跑在
+    ext4 —— 不给这两个限定，读者会把「换平台」读成「换工具」，进而得出「本工具更快」。
+    这与 D24「不许扩写支持矩阵」是同一类纪律：**数字出去之前，限定条件必须同页。**
+    """
+    docs = []
+
+    def add(pp):
+        if pp.is_file() and pp not in docs:
+            docs.append(pp)
+
+    for pat in ("README.md", "docs/*.md", "adapters/**/README.md", "KNOWN-LIMITS.md"):
+        for pp in root.glob(pat):
+            add(pp)
+    if not docs:
+        return Finding("WB28", "SKIP", msg="无文档可查")
+
+    bad, checked = [], 0
+    for pp in docs:
+        text = read(pp)
+        if "L4" not in text:
+            continue
+        if not any(w in text for w in _SPEED_WORDS):
+            continue
+        checked += 1
+        has_n = bool(re.search(_N_RX, text))
+        has_ext4 = "ext4" in text.lower()
+        if not (has_n and has_ext4):
+            missing = []
+            if not has_n:
+                missing.append("样本量 N")
+            if not has_ext4:
+                missing.append("项目是否已迁进 ext4")
+            bad.append((pp, 0, "L4 提速表述缺限定：" + " + ".join(missing)))
+    if bad:
+        return Finding("WB28", "FAIL", fmt(bad, root),
+                       "把 L4 当提速证据却没给限定 → 读者会把「换平台」读成「换工具」")
+    if checked == 0:
+        return Finding("WB28", "SKIP", msg="文档里没有把 L4 当提速证据的表述")
+    return Finding("WB28", "PASS", msg=f"{checked} 份文档的 L4 提速表述均带 N 与 ext4 限定")
+
+
 IMPL = {"WB01": wb01, "WB02": wb02, "WB03": wb03, "WB04": wb04, "WB05": wb05,
         "WB06": wb06, "WB07": wb07, "WB08": wb08, "WB09": wb09, "WB10": wb10,
         "WB11": wb11, "WB12": wb12, "WB13": wb13, "WB14": wb14, "WB15": wb15,
         "WB16": wb16, "WB17": wb17, "WB18": wb18, "WB19": wb19, "WB20": wb20,
         "WB21": wb21, "WB22": wb22, "WB23": wb23, "WB24": wb24,
-        "WB25": wb25, "WB26": wb26, "WB27": wb27}
+        "WB25": wb25, "WB26": wb26, "WB27": wb27, "WB28": wb28}
 
 
 # ── 主流程 ──────────────────────────────────────────────────────────────────
 # 这些规则看的是产物/文档/证据，不依赖 Rust 源码；其余规则无源码时必须 SKIP
-ARTIFACT_RULES = {"WB02", "WB21", "WB23", "WB24", "WB26", "WB27"}
+ARTIFACT_RULES = {"WB02", "WB21", "WB23", "WB24", "WB26", "WB27", "WB28"}
 
 
 def run(root: Path, only=None, min_sev="P1"):
@@ -828,6 +888,7 @@ def selftest():
         "WB25": {"src/main.rs": 'fn main(){}'},  # 缺 build.rs → L2 拦截失效
         "WB27": {"scripts/a.ps1": 'Write-Host "无 BOM 的中文注释"\n'},  # 缺 BOM → 必须 FAIL
         "WB27|bat_bom": {"scripts/b.bat": b"\xef\xbb\xbf@echo off\r\n"},  # bat 带 BOM → FAIL
+        "WB28": {"README.md": '# x\n\nL4 实测显示本工具提速明显，快得多。\n'},  # 缺 N 与 ext4 → FAIL
     }
     GOOD = {
         "WB01": {"src/sandbox.rs": 'fn run(){ let mut c=Command::new("bwrap"); c.env_clear();'
@@ -907,7 +968,8 @@ def selftest():
         merged["evidence/probe.ndjson"] = (
             '\n'.join('{"assert":"A%d","ok":true}' % i for i in range(1, 11)) + '\nPROBE_OK\n')
         merged["README.md"] = ('# wslbridge\n\n沙箱内只能看到发行版原生文件；宿主路径不进沙箱。\n'
-                              '本工具**不判断被执行内容本身是否安全**。\n')
+                              '本工具**不判断被执行内容本身是否安全**。\n'
+                              'L4 口径示例：N=120，项目未迁进 ext4，故不宣称提速。\n')
         merged["scripts/ok.ps1"] = b"\xef\xbb\xbfWrite-Host \"ok\"\n"
         merged["scripts/ok.sh"] = b"#!/bin/sh\ntrue\n"
         merged["scripts/ok.bat"] = b"@echo off\r\necho ok\r\n"
@@ -916,7 +978,7 @@ def selftest():
                              ' { panic!("release must not enable _danger_*") } }')
         put(root, {"build.rs": merged.pop("build.rs")})
         put(root, merged)
-        _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24", "WB26", "WB27"])
+        _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24", "WB26", "WB27", "WB28"])
         for f in fs:
             if f.status == "FAIL":
                 fails.append(f"{f.rule} 干净样本误报 — {f.msg}")
