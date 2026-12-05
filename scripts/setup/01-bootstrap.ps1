@@ -36,49 +36,51 @@ Step 2 "检查并安装 bubblewrap + uidmap + git + curl + 构建依赖"
 # 导致 apt-get update 返回 100，整条 && 链失败 —— 而那两个源与本项目毫无关系。
 # 所以顺序改成：先看缺什么 → 缺了才 update（且允许失败）→ 再装。
 $pkgs = 'bubblewrap uidmap git curl ca-certificates build-essential pkg-config libssl-dev'
-$chkText = (& wsl.exe -d $Distro -u root -- bash -lc "dpkg -s $pkgs >/dev/null 2>&1 && echo ALL_PRESENT || echo SOME_MISSING" 2>&1) -join ''
-if ($chkText -match 'ALL_PRESENT') {
-    Write-Host "  依赖已齐，跳过 apt（不动你的系统）" -ForegroundColor Green
-} else {
-    $cmd = @'
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq >/tmp/wb-apt-update.log 2>&1 || echo "WARN: apt-get update 部分失败（第三方源问题，不影响本次安装），失败行如下："
-grep -E "^(E:|W: Failed)" /tmp/wb-apt-update.log 2>/dev/null | head -6 || true
-apt-get install -y --no-install-recommends bubblewrap uidmap git curl ca-certificates build-essential pkg-config libssl-dev
-'@
-    $rc = Run-InDistro -AsRoot -Cmd $cmd
-    if ($rc -ne 0) {
-        throw @"
-apt 安装失败（rc=$rc）。
-常见原因与处置：
-  1. 第三方源损坏（如 rabbitmq/cloudsmith 无 noble Release）：不影响本项目，
-     可临时禁用该源后重试，例如：
-       sudo sed -i '/cloudsmith.io/d' /etc/apt/sources.list.d/*.list
-  2. 需要 sudo 密码：先在终端里手动执行一次 sudo 以缓存凭据，再重跑本步骤。
-  3. 网络不可达：确认发行版能访问 archive.ubuntu.com。
+
+# 复杂脚本不做参数传递：PowerShell 5.1 传给原生命令时会丢内层双引号，
+# `grep -E "^(E:|W: Failed)"` 会变成裸括号，bash 直接语法错误（真机踩过，rc=2）。
+# 所以逻辑放在 scripts/setup/install-deps.sh，这里只传一个纯 ASCII 路径。
+$scriptWin = Join-Path $repo 'scripts\setup\install-deps.sh'
+if (-not (Test-Path $scriptWin)) { throw "缺少 $scriptWin" }
+$drive = $scriptWin.Substring(0,1).ToLower()
+$rest  = $scriptWin.Substring(2).Replace('\','/')
+$scriptUnix = "/mnt/$drive$rest"
+
+$rc = & wsl.exe -d $Distro -u root -- bash $scriptUnix
+if ($LASTEXITCODE -ne 0) {
+    throw @"
+依赖安装失败（rc=$LASTEXITCODE）。上方输出里若有 apt_update=partial_fail，
+那只是第三方源损坏（如 rabbitmq/cloudsmith 无 noble Release），与本项目无关；
+若 deps=install_failed，按脚本打印的三条处置执行后重跑本步骤。
 "@
-    }
 }
 
 Step 3 "验证 bwrap 硬开关可用（逐项给，禁用 --unshare-all）"
-$rc = Run-InDistro -Cmd 'bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --ro-bind / / --proc /proc --dev /dev /bin/sh -c "cat /proc/self/uid_map" 2>&1'
-if ($rc -ne 0) {
-    Write-Host "  [WARN] bwrap 硬开关失败。常见原因：unprivileged userns 被禁。" -ForegroundColor Yellow
-    Write-Host "         检查：sysctl kernel.unprivileged_userns_clone / user.max_user_namespaces" -ForegroundColor Yellow
+$verifyUnix = $scriptUnix -replace 'install-deps\.sh$', 'verify-bwrap.sh'
+& wsl.exe -d $Distro -- bash $verifyUnix
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  [WARN] bwrap 验证未通过（rc=$LASTEXITCODE）。看上方 VERDICT= 行：" -ForegroundColor Yellow
+    Write-Host "         BWRAP_MISSING → 先装 bubblewrap" -ForegroundColor Yellow
+    Write-Host "         IDENTITY_FAKE_GREEN → 退出码 0 但 userns 没真建（假绿）" -ForegroundColor Yellow
+    Write-Host "         BWRAP_FAIL → 查 userns / AppArmor，不默认怪某一个" -ForegroundColor Yellow
     Write-Host "         这条不解决，M1 的 fail-closed 无法验证，必须先处理。" -ForegroundColor Yellow
 } else {
-    Write-Host "  OK: userns 可用，uid_map 已读到" -ForegroundColor Green
+    Write-Host "  OK: userns 真实建立" -ForegroundColor Green
 }
 
 if (-not $SkipRust) {
     Step 4 "安装 Rust 工具链（$RustToolchain，装在发行版内，装在 Windows 上无效）"
-    $cmd = 'command -v cargo >/dev/null 2>&1 && { echo ALREADY; cargo --version; } || { curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain ' + $RustToolchain + ' --profile minimal && . "$HOME/.cargo/env" && cargo --version; }'
-    $rc = Run-InDistro -Cmd $cmd
-    if ($rc -ne 0) { throw "Rust 装失败（rc=$rc）。检查发行版能否访问 static.rust-lang.org。" }
+    $rustUnix = $scriptUnix -replace 'install-deps\.sh$', 'install-rust.sh'
+    & wsl.exe -d $Distro -- bash $rustUnix $RustToolchain
+    if ($LASTEXITCODE -ne 0) {
+        throw "Rust 安装失败（rc=$LASTEXITCODE）。看上方输出：rust=need_curl → 先跑依赖安装；rust=install_failed → 检查能否访问 static.rust-lang.org"
+    }
+}
 
-    Step 5 "核对构建依赖（已在第 2 步装过，这里只验证不重装）"
-    $rc = Run-InDistro -Cmd 'for c in cc gcc pkg-config git curl; do printf "%-12s %s\n" "$c" "$(command -v $c || echo MISSING)"; done'
-    if ($rc -ne 0) { Write-Host "  [WARN] 依赖核对未跑通，M1 编译时可能报错。" -ForegroundColor Yellow }
+Step 5 "核对工具链（只验证，不重装）"
+foreach ($c in @('cc','gcc','pkg-config','git','curl','bwrap','cargo')) {
+    $r = (& wsl.exe -d $Distro -- bash -lc "command -v $c || echo MISSING" 2>&1) -join ''
+    "{0,-12} {1}" -f $c, $r.Trim()
 }
 
 Step 6 "汇总"
