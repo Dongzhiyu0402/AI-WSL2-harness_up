@@ -37,7 +37,7 @@ MAX_FILE_BYTES = 2 * 1024 * 1024
 # WB 编号 → (severity, 一句话判据)。与 docs §8.2 表格逐条对齐；WB24 会校验一致性。
 RULES = {
     "WB01": ("P0", "不存在无沙箱直接执行路径（bwrap 之外无 Command::new 出口）"),
-    "WB02": ("P0", "interop 三重机制 + A1–A9 断言齐全且被 probe 真实调用"),
+    "WB02": ("P0", "probe 输出 NDJSON 九条 A1–A9 全 ok + PROBE_OK（行为门禁）"),
     "WB03": ("P0", "bwrap 参数未全盘暴露根文件系统，且禁用 --unshare-all / -try"),
     "WB04": ("P0", "路径校验是组件级归一化，非字符串 starts_with"),
     "WB05": ("P0", "打开文件带 O_NOFOLLOW 或 openat2(RESOLVE_BENEATH)"),
@@ -61,6 +61,7 @@ RULES = {
     "WB23": ("P1", "性能基线三件套齐全（env.json/raw.jsonl/analyze.py）"),
     "WB24": ("P1", "本文档每个 WB 编号都有执行器（无孤儿编号）"),
     "WB25": ("P0", "发布产物三道锁：release 不含 _danger_，摘 bwrap 后返回 BWRAP_MISSING"),
+    "WB26": ("P0", "文案门禁（= 架构师 W05）：禁四类安全措辞 + 必须有「不判断内容本身是否安全」"),
 }
 
 SEV_ORDER = {"P0": 0, "P1": 1}
@@ -168,44 +169,67 @@ def wb01(files, root, ctx):
 
 
 def wb02(files, root, ctx):
-    """interop 三重机制 + A1–A9 断言齐全，且标记必须落在被 probe 调用的函数里。
+    """行为门禁：解析 `probe sandbox` 的 NDJSON 输出；源码 grep 只作 L1 预检。
 
-    依据 04 §4.6 / §4.6.2：四个通道各对应一条断言，所以「标记存在」= 「通道真被堵」。
-    注释掉的探测比没有更糟（让 WB02 变绿而实际什么都没做），故额外要求标记出现在
-    `probe.rs`（或它引用的模块）里。真调用图需编译期分析，这里做静态近似，
-    与架构师的 W03 门禁配合使用。
+    约定（04 §4.6.2）：探针输出九行 {"assert":"A1","ok":true,...} … {"assert":"A9",...}，
+    末行 {"assert":"PROBE_OK"} 或纯文本 PROBE_OK。
+    源码里的 `// A1` 注释能骗过 grep，但骗不过 NDJSON —— 所以 grep 不能是唯一证据。
     """
+    expected = [f"A{i}" for i in range(1, 10)]
+
+    # L1 预检（廉价，只报不判死；缺了说明探针可能没接线，给出提示）
     blob = "\n".join(read(p) for p in files)
-    if "PROBE_OK" not in blob:
-        return Finding("WB02", "FAIL", where="全项目",
-                       msg="找不到 PROBE_OK 标记 → 沙箱探针不存在或未接线（04 §4.6 / §9 步 16）")
-    got = {n for n in range(1, 10) if re.search(rf"\bA{n}\b", blob)}
-    miss = sorted(set(range(1, 10)) - got)
+    l1_missing = [a for a in expected if not re.search(rf"\b{a}\b", blob)]
+
+    # 找行为证据：evidence/** 下的 ndjson/jsonl，或任何 probe*.ndjson
+    cands = sorted(set(
+        [p for p in root.rglob("*.ndjson")] + [p for p in root.rglob("*.jsonl")
+                                              if "probe" in p.name.lower()] +
+        [p for p in root.rglob("probe*.json") if "probe" in p.name.lower()]
+    ))
+    # 注意：不能用 SKIP_DIRS 过滤 —— 它含 evidence（那是跳过 Rust 扫描用的），
+    # 而探针证据恰恰就在 evidence/ 下。
+    _noise = {".git", "target", "node_modules", "vendor", ".cargo"}
+    cands = [p for p in cands if not any(d in p.parts for d in _noise)]
+    if not cands:
+        why = "未找到 probe NDJSON（跑 `./wslbridge probe sandbox > evidence/probe.ndjson`）"
+        if l1_missing:
+            why += f"；L1 预检同时缺标记 {l1_missing}"
+        return Finding("WB02", "SKIP", where="evidence/", msg=why + " → 不可判，不是通过")
+
+    bad, ok_asserts = [], set()
+    for p in cands:
+        text = read(p)
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        seen_probe_ok = False
+        for ln in lines:
+            if ln == "PROBE_OK" or '"PROBE_OK"' in ln:
+                seen_probe_ok = True
+                continue
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            name = str(rec.get("assert") or rec.get("id") or "").strip()
+            if name in expected:
+                if rec.get("ok") is True:
+                    ok_asserts.add(name)
+                else:
+                    bad.append((p, 0, f"{name} 判 false：{rec.get('detail') or rec.get('msg') or ''}"))
+            elif name == "PROBE_OK":
+                seen_probe_ok = True
+        if not seen_probe_ok:
+            bad.append((p, 0, "缺少 PROBE_OK 末行"))
+
+    miss = [a for a in expected if a not in ok_asserts]
     if miss:
-        return Finding("WB02", "FAIL", where=", ".join(f"A{i}" for i in miss),
-                       msg=f"A1–A9 缺 {len(miss)} 条（{['A%d' % i for i in miss]}）→ "
-                           "任一通道没断言就等于没关（04 §4.6）")
-
-    # 调用点：标记必须集中在 probe 模块里，不许散落在注释/文档/Debug 输出中
-    probe_files = [p for p in files if p.name in ("probe.rs", "sandbox_probe.rs")]
-    if not probe_files:
-        return Finding("WB02", "FAIL", where="全项目",
-                       msg="找不到 probe.rs / sandbox_probe.rs → A1–A9 无处承载，"
-                           "「标记存在」证明不了通道被堵（04 §4.6.2）")
-    probe_blob = "\n".join(read(p) for p in probe_files)
-    in_probe = {n for n in range(1, 10) if re.search(rf"\bA{n}\b", probe_blob)}
-    stale = sorted(set(range(1, 10)) - in_probe)
-    if stale:
-        return Finding("WB02", "FAIL", where=", ".join(f"A{i}" for i in stale),
-                       msg=f"A{stale} 出现在别处但不在 probe 模块里 → 疑似注释或未接线，"
-                           "属假绿风险（架构师 W03 同一判据）")
-
-    forms = {"env": r"WSL_INTEROP", "binfmt": r"binfmt_misc",
-             "socket": r"/run/WSL|AF_VSOCK|vsock", "unc": r"wsl\.localhost|wsl\\?\$"}
-    hint = [k for k, pat in forms.items() if not re.search(pat, blob, re.I)]
-    msg = "PROBE_OK + A1–A9 齐全且落在 probe 模块"
-    if hint:
-        msg += f"；通道标记未见 {hint}（需人工复核）"
+        bad.append((cands[0], 0, f"NDJSON 里 {miss} 未出现或未 ok"))
+    if bad:
+        return Finding("WB02", "FAIL", fmt(bad, root),
+                       "探针行为证据不合格 → 沙箱通道没真被堵（grep 绿不代表实际绿）")
+    msg = f"NDJSON 九条 A1–A9 全 ok + PROBE_OK（{rel(root, cands[0])}）"
+    if l1_missing:
+        msg += f"；但 L1 源码缺标记 {l1_missing}（需查探针是否被真实调用）"
     return Finding("WB02", "PASS", msg=msg)
 
 
@@ -501,30 +525,22 @@ def wb22(files, root, ctx):
 
 
 def wb23(files, root, ctx):
-    """性能基线可复现：脚本三件套 + 实测产物（env.json + 四臂基线 CSV）。
-
-    脚本目录以 scripts/setup/00-probe.ps1 / 01-bootstrap.ps1 / 02-m0-baseline.ps1 为准。
-    只有脚本没有数据 → SKIP（脚本就位不等于出过结论）。
-    """
-    scripts = [root / "scripts/setup/00-probe.ps1",
-               root / "scripts/setup/01-bootstrap.ps1",
-               root / "scripts/setup/02-m0-baseline.ps1",
-               root / "scripts/perf/analyze.py"]
+    """M0 四产物 + 两件脚本。少一件即 M0 判据不成立。"""
+    scripts = [root / "scripts/perf/run_m0.ps1", root / "scripts/perf/analyze.py"]
     miss_script = [rel(root, p) for p in scripts if not p.is_file()]
     if miss_script:
         return Finding("WB23", "SKIP", where=", ".join(miss_script),
-                       msg=f"基线脚本缺 {len(miss_script)}/4 → M0 判据无来源")
+                       msg=f"基线脚本缺 {len(miss_script)}/2 → M0 判据无来源")
 
-    ev = [root / "evidence/env.json"] + sorted(root.glob("evidence/m0-baseline-*.csv")) \
-        + sorted(root.glob("**/m0-baseline-*.csv"))
-    have_env = (root / "evidence/env.json").is_file()
-    have_data = any(p.suffix.lower() == ".csv" and "m0-baseline" in p.name for p in ev)
-    if not (have_env and have_data):
-        return Finding("WB23", "SKIP", where="evidence/",
-                       msg=f"脚本就位但实测数据缺（env.json={have_env}, 基线CSV={have_data}）"
-                           " → 不许出性能结论")
+    arts = [root / "evidence/env.json", root / "evidence/raw.jsonl",
+            root / "evidence/summary.json", root / "evidence/host.txt"]
+    miss_art = [rel(root, p) for p in arts if not p.is_file()]
+    if miss_art:
+        return Finding("WB23", "SKIP", where=", ".join(miss_art),
+                       msg=f"M0 四产物缺 {len(miss_art)}/4（env.json/raw.jsonl/summary.json/host.txt）"
+                           " → 判据不成立，不许出性能结论")
     return Finding("WB23", "SKIP", where="evidence/",
-                   msg="脚本与数据齐全，需跑 analyze.py 核对判据与重跑偏差 ≤5%")
+                   msg="四产物齐全，需跑 analyze.py 核对判据与重跑偏差 ≤5%")
 
 
 def wb24(files, root, ctx):
@@ -573,17 +589,77 @@ def wb25(files, root, ctx):
                    msg="产物存在，L3 需实际执行两条命令（本门禁不代跑二进制）")
 
 
+# 架构师 W05 的禁用措辞。判据来自 04 §7.0「保证什么 / 不保证什么」。
+FORBIDDEN_CLAIMS = ["沙箱内文件可信", "沙箱内代码安全", "已隔离不可信代码", "安全沙箱"]
+REQUIRED_DISCLAIMER = ["不判断被执行内容本身是否安全", "不判断被执行内容是否安全",
+                       "不保证被执行内容本身安全"]
+
+
+def _claim_docs(root: Path):
+    """要查的文档：根 README、已知限制、docs/ 下的 README 与适配器 README。"""
+    want, seen = [], set()
+
+    def add(p):
+        if p.is_file() and p not in seen:
+            seen.add(p)
+            want.append(p)
+
+    for pat in ("README.md", "KNOWN-LIMITS.md", "SECURITY.md",
+                "docs/**/README.md", "docs/*限制*.md", "adapters/**/README.md",
+                "crates/*/README.md"):
+        for p in root.glob(pat):
+            add(p)
+    return want
+
+
+def wb26(files, root, ctx):
+    """文案门禁（= 架构师 W05）：禁四类「安全」措辞，且必须有免责声明句。"""
+    docs = _claim_docs(root)
+    if not docs:
+        return Finding("WB26", "FAIL", where="全项目",
+                       msg="找不到任何 README/已知限制文档 → 无法证明「如实说明不保证什么」")
+
+    hits, has_disclaimer, negated = [], False, 0
+    for p in docs:
+        text = read(p)
+        for line_no, line in enumerate(text.splitlines(), 1):
+            for bad in FORBIDDEN_CLAIMS:
+                idx = line.find(bad)
+                while idx != -1:
+                    # 误报豁免（写在这里而不是加全局 ignore）：
+                    # 「不承诺『沙箱内文件可信』」这类**否定式引用**是正确的免责声明，
+                    # 不能当违规。判据：短语前 12 字符内出现否定标记。
+                    prefix = line[max(0, idx - 12):idx]
+                    if any(neg in prefix for neg in ("不", "禁止", "无法", "勿", "别", "非", "避免")):
+                        negated += 1
+                    else:
+                        hits.append((p, line_no, line.strip()[:120]))
+                        break
+                    idx = line.find(bad, idx + 1)
+            if any(good in line for good in REQUIRED_DISCLAIMER):
+                has_disclaimer = True
+    if hits:
+        return Finding("WB26", "FAIL", fmt(hits, root),
+                       "对外文案出现被禁的「安全」措辞 → 把拦不住说成拦住了（S04 / 04 §7.0）")
+    if not has_disclaimer:
+        return Finding("WB26", "FAIL", where=", ".join(rel(root, p) for p in docs[:4]),
+                       msg="缺「不判断被执行内容本身是否安全」声明句 → 用户会误以为内容被审查过")
+    tail = f"；{negated} 处为否定式引用（正确用法，已豁免）" if negated else ""
+    return Finding("WB26", "PASS",
+                   msg=f"{len(docs)} 份文档：无禁用措辞 + 免责声明句存在{tail}")
+
+
 IMPL = {"WB01": wb01, "WB02": wb02, "WB03": wb03, "WB04": wb04, "WB05": wb05,
         "WB06": wb06, "WB07": wb07, "WB08": wb08, "WB09": wb09, "WB10": wb10,
         "WB11": wb11, "WB12": wb12, "WB13": wb13, "WB14": wb14, "WB15": wb15,
         "WB16": wb16, "WB17": wb17, "WB18": wb18, "WB19": wb19, "WB20": wb20,
         "WB21": wb21, "WB22": wb22, "WB23": wb23, "WB24": wb24,
-        "WB25": wb25}
+        "WB25": wb25, "WB26": wb26}
 
 
 # ── 主流程 ──────────────────────────────────────────────────────────────────
 # 这些规则看的是产物/文档/证据，不依赖 Rust 源码；其余规则无源码时必须 SKIP
-ARTIFACT_RULES = {"WB21", "WB23", "WB24"}
+ARTIFACT_RULES = {"WB02", "WB21", "WB23", "WB24", "WB26"}
 
 
 def run(root: Path, only=None, min_sev="P1"):
@@ -649,7 +725,10 @@ def selftest():
     # 坏样本：跑完必须 FAIL
     BAD = {
         "WB01": {"src/main.rs": 'fn run(){ let _ = Command::new("sh").arg("-c").arg(user).spawn(); }'},
-        "WB02": {"src/probe.rs": 'fn probe(){ /* A1 A2 A3 A4 A5 A6 A7 A8 */ }'},  # 缺 A9 与 PROBE_OK
+        "WB26": {"README.md": '# wslbridge\n\n本产品是安全沙箱，沙箱内文件可信。\n'},  # 禁用措辞
+        "WB02": {"evidence/probe.ndjson": (
+            '\n'.join('{"assert":"A%d","ok":%s}' % (i, 'false' if i == 5 else 'true')
+                      for i in range(1, 10)) + '\nPROBE_OK\n')},  # A5 假 → 必须 FAIL
         "WB03": {"src/sandbox.rs": 'let a = ["--dev-bind", "/", "/"];'},
         "WB04": {"src/path.rs": 'if user_path.starts_with(root) { ok() }'},
         "WB06": {"src/a.rs": 'fn f(path:&str){ path.to_lowercase() }',
@@ -725,12 +804,16 @@ def selftest():
         merged.setdefault("src/main.rs", "")
         merged["src/probe.rs"] = NOISE
         put(root, merged)
+        merged["evidence/probe.ndjson"] = (
+            '\n'.join('{"assert":"A%d","ok":true}' % i for i in range(1, 10)) + '\nPROBE_OK\n')
+        merged["README.md"] = ('# wslbridge\n\n沙箱内只能看到发行版原生文件；宿主路径不进沙箱。\n'
+                              '本工具**不判断被执行内容本身是否安全**。\n')
         merged["build.rs"] = ('fn main(){ if std::env::var("PROFILE").as_deref() == Ok("release")'
                              ' && cfg!(feature = "_danger_unsafe_no_sandbox")'
                              ' { panic!("release must not enable _danger_*") } }')
         put(root, {"build.rs": merged.pop("build.rs")})
         put(root, merged)
-        _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24"])
+        _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24", "WB26"])
         for f in fs:
             if f.status == "FAIL":
                 fails.append(f"{f.rule} 干净样本误报 — {f.msg}")

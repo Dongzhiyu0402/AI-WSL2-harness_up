@@ -77,6 +77,7 @@ powershell -ExecutionPolicy Bypass -File scripts/setup/02-m0-baseline.ps1
 - 需要 interop 的人可以显式 opt-out，但响应会带 `degraded` 标记，此时**不得宣称沙箱完整**。
 - **opt-out 会让风险等级变掉**：默认模式下沙箱内看不见 Windows 面；一旦 opt-out，Windows 用户态整个可见，逃逸面从「内核 0day」扩到「任意 Windows 二进制」。所以此时「MVP 不上 seccomp」这条从可接受变成不可接受——opt-out 只适合单人个人机上的短时调试。
 - 后端有两类平面：Linux 平面由 bwrap 约束；Windows 平面（盘符路径、`\\wsl$`、`/mnt/c`）由路由层判定归属。`\\wsl$` 反向写入无法被路径权限拦住，因此**本仓库不承诺「沙箱内文件可信」**。
+- **本工具不判断被执行内容本身是否安全**；沙箱的作用是限制它能碰到什么，不是审查它做了什么。经 Windows 侧写入发行版的脚本，在沙箱内会被照常执行——这一点不隐瞒，也不打算靠拦截解决。
 - 已知残留风险（详见 `docs/04` §4.7）：默认允许 `$HOME` 读写（否则第一天不可用），未列入 deny 的凭据仍可读；MVP 不上 seccomp，挡不住定向 syscall 逃逸。多租户共享后端前必须改配置。
 
 ## 许可
