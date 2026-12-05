@@ -161,9 +161,14 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
      "distro":{"name":"Ubuntu-24.04","kernel":"待 M0 实测采集","userns":true},
      "sandbox":{"level":"full","bwrap_version":"待 M0 实测采集"},
      "limits":{"max_frame_bytes":16777216,"max_inflight_ops":8,
-               "max_sessions":64,"default_timeout_ms":120000}
+               "max_sessions":64,"default_timeout_ms":120000,
+               "max_argv_strlen":131072,"max_argv_count":4096,
+               "max_argv_total":1048576,        // = min(1 MiB, RLIMIT_STACK/4)，见 §2.2
+               "max_env_count":256}
    }}
 ```
+
+`limits` 必须把所有上限**如实报给调用方**，不许只活在代码里——适配器要据此在本地就拦住超限参数，而不是每次都发给后端吃一个 `PAYLOAD_TOO_LARGE`。`max_argv_total` 是启动时按 `RLIMIT_STACK` 算出来的动态值（§2.2）。
 
 `proto` 不匹配主版本 → `PROTOCOL_VERSION_MISMATCH`，后端**主动关闭连接**。理由：协议不同版本的 op 语义可能相反，硬跑比不跑更危险。
 
@@ -261,13 +266,19 @@ D04「Unix socket 可选」按此落地：socket 是**发行版内的第二入�
 |---|---|---|---|
 | 单个 `argv` 元素字节数 | **131072**（`MAX_ARG_STRLEN` = 32 × 4096） | `PAYLOAD_TOO_LARGE` + `reason:"argv_len"` | 内核硬限制，超过必然 `E2BIG` |
 | `argv` 元素个数 | **4096** | `PAYLOAD_TOO_LARGE` + `reason:"argv_count"` | 实用上限；超过说明调用方在拼一个巨型命令，该改用脚本文件 |
-| `argv` 总字节（含 `env` 的 key+value） | **1048576**（1 MiB） | `PAYLOAD_TOO_LARGE` + `reason:"argv_total"` | 栈上限（典型 `RLIMIT_STACK` 8 MiB）的四分之一，给 env 与内核指针数组留余量 |
+| `argv` 总字节（含 `env` 的 key+value） | **1048576**（1 MiB），但取 `min(1 MiB, RLIMIT_STACK/4)` | `PAYLOAD_TOO_LARGE` + `reason:"argv_total"` | 内核的实际上限是 `RLIMIT_STACK/4`（默认 8 MiB 栈 → 2 MiB）。我们取 1 MiB 与 `RLIMIT_STACK/4` 的**较小值**，见下方说明 |
 | `env` 条目数 | **256** | `PAYLOAD_TOO_LARGE` + `reason:"env_count"` | — |
 | `env` 的 key 格式 | `[A-Za-z_][A-Za-z0-9_]*` | `INVALID_PARAMS` + `detail.field:"env"` | 非法 key 会被 shell 静默丢弃，静默丢弃比报错难查得多 |
 
 **边界语义**：恰好等于上限**必须成功**，不许"等于就拒"。测试要覆盖 `= 上限` 与 `= 上限 + 1` 两个点（QA 的 S15 按此断言）。
 
 **为什么必须预检**：不预检的话，内核返回 `E2BIG`，我们只能映射成 `SPAWN_FAILED`——那会让调用方以为是环境问题去查发行版，实际是自己参数写大了。**把调用方的错归因成环境问题，是最贵的错误。**
+
+**为什么 `argv_total` 不能只写死 1 MiB**：内核对 argv+env 字符串总量的实际限制是 `RLIMIT_STACK / 4`（默认栈 8 MiB → 2 MiB）。若用户或某个 Harness 把 `RLIMIT_STACK` 调到 2 MiB，实际限制降到 512 KiB——此时我们若只按 1 MiB 放行，就会放过去再被内核以 `E2BIG` 打回，又落回"归因成环境问题"那个坑。
+
+所以**启动时读一次 `RLIMIT_STACK`，算出 `effective_argv_total = min(1048576, rlimit_stack/4)`，写进 `hello.limits`**，让调用方一开始就知道真实上限。这一条也进 `hello` 返回体，不许只活在代码里。
+
+（`MAX_ARG_STRLEN = 131072` 是内核硬常量 `32 × PAGE_SIZE`，不随 `RLIMIT_STACK` 变，所以单个元素的上限可以写死。）
 
 **禁止调用方注入的两个环境变量**（安全，不是风格）：
 
@@ -432,7 +443,7 @@ QA 提出了一套更细的 `WB-ERR`（16 个），其中 4 个与本节冲突�
 | `SANDBOX_UNAVAILABLE` | `SANDBOX_UNAVAILABLE` | `bwrap_selfcheck_failed` | 同名 |
 | `SANDBOX_START_FAILED` | `SANDBOX_UNAVAILABLE` | `bwrap_start_failed` | F2 判定 |
 | `SANDBOX_ESCAPE_DETECTED` | `SANDBOX_UNAVAILABLE` | `escape_assertion_failed` | F3 判定；`detail.failed_assert` 给 A1–A9 的编号 |
-| `SANDBOX_USERNS_UNAVAILABLE`（本文件新增） | `SANDBOX_UNAVAILABLE` | `userns_unavailable` | F2 判定：bwrap 存在但真的建不出 user ns（AppArmor 拦截、或 `uid_map` 恒等映射两种情形） |
+| `SANDBOX_USERNS_UNAVAILABLE`（本文件新增） | `SANDBOX_UNAVAILABLE` | `userns_unavailable` / `apparmor_userns_restricted` / `uid_map_identity` | F2 判定：bwrap 存在但真的建不出 user ns。三个 reason 分别对应「未知原因」/「AppArmor 拦的」/「命令成功但 uid_map 是恒等映射（等于没隔离）」，**修法各不相同，必须分开报** |
 | `INTEROP_ENABLED` | `SANDBOX_UNAVAILABLE` | `interop_residual` | 检出 interop 残留（4 形态）→ 按 F3 处理，全停 |
 | `PATH_OUT_OF_ROOT` | `PATH_NOT_ALLOWED` | `outside_allowlist` | R1/R2/R6/R7 |
 | `PATH_SYMLINK_ESCAPE` | `PATH_NOT_ALLOWED` | `symlink_escape` | R3；`openat2` 返回 `EXDEV` |
@@ -957,7 +968,7 @@ QA 的 WB02 会在源码里搜四个标记做静态判定。**我把"四类通�
 | # | 判定 | 检测时机 | 结果 |
 |---|---|---|---|
 | F1 | `bwrap` 找不到 / 不可执行 / `bwrap --version` 非 0 / 版本低于 `MIN_BWRAP_VERSION` | **启动时一次**（解析 + 校验 + 钉死绝对路径），`hello` 回报结果 | `BWRAP_MISSING` + `reason:"not_found"` / `"not_executable"` / `"version_check_failed"` / `"version_too_old"`；`sandbox_dead=true` |
-| F2 | `bwrap` 存在但**真的建不出 user ns**。检测必须用硬开关（`--unshare-user --unshare-pid --ro-bind / / true`，**不用 `--unshare-all`**，否则自检也会静默通过），非 0 退出即失败。**并且**必须校验 userns 真的建起来了：读 `/proc/self/uid_map` 必须存在**非恒等映射行**（`0 0 4294967295` 这种恒等映射不算），因为 `-try` 语义与 AppArmor 拦截都可能让命令"成功但没隔离" | `hello` 握手时 | `SANDBOX_UNAVAILABLE` + `reason:"userns_unavailable"`；`sandbox_dead=true` |
+| F2 | `bwrap` 存在但**真的建不出 user ns**。检测必须用硬开关（`--unshare-user --unshare-pid --ro-bind / / true`，**不用 `--unshare-all`**，否则自检也会静默通过），非 0 退出即失败。**并且**必须校验 userns 真的建起来了：读 `/proc/self/uid_map` 必须存在**非恒等映射行**（`0 0 4294967295` 这种恒等映射不算），因为 `-try` 语义与 AppArmor 拦截都可能让命令"成功但没隔离" | `hello` 握手时 | `SANDBOX_UNAVAILABLE` + `reason` 为 `apparmor_userns_restricted` / `uid_map_identity` / `userns_unavailable` 三者之一；`sandbox_dead=true` |
 | F3 | §4.6 的 A1–A9 任一不满足 | `hello` 握手时（全跑一次，约数十 ms）+ 每 **N=100** 次 exec 后抽样重跑 | `SANDBOX_UNAVAILABLE`；`sandbox_dead=true` |
 
 #### `bwrap` 的解析策略（F1 的实现细节，QA 的步 11 依赖它）

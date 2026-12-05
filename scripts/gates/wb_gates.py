@@ -501,14 +501,30 @@ def wb22(files, root, ctx):
 
 
 def wb23(files, root, ctx):
-    """性能基线三件套。"""
-    need = [root / "scripts/perf/env.json", root / "scripts/perf/raw.jsonl",
-            root / "scripts/perf/analyze.py"]
-    miss = [rel(root, p) for p in need if not p.is_file()]
-    if miss:
-        return Finding("WB23", "SKIP", where=", ".join(miss),
-                       msg=f"性能三件套缺 {len(miss)}/3 → 不许出性能结论（M0 判据无来源）")
-    return Finding("WB23", "PASS", msg="三件套齐全")
+    """性能基线可复现：脚本三件套 + 实测产物（env.json + 四臂基线 CSV）。
+
+    脚本目录以 scripts/setup/00-probe.ps1 / 01-bootstrap.ps1 / 02-m0-baseline.ps1 为准。
+    只有脚本没有数据 → SKIP（脚本就位不等于出过结论）。
+    """
+    scripts = [root / "scripts/setup/00-probe.ps1",
+               root / "scripts/setup/01-bootstrap.ps1",
+               root / "scripts/setup/02-m0-baseline.ps1",
+               root / "scripts/perf/analyze.py"]
+    miss_script = [rel(root, p) for p in scripts if not p.is_file()]
+    if miss_script:
+        return Finding("WB23", "SKIP", where=", ".join(miss_script),
+                       msg=f"基线脚本缺 {len(miss_script)}/4 → M0 判据无来源")
+
+    ev = [root / "evidence/env.json"] + sorted(root.glob("evidence/m0-baseline-*.csv")) \
+        + sorted(root.glob("**/m0-baseline-*.csv"))
+    have_env = (root / "evidence/env.json").is_file()
+    have_data = any(p.suffix.lower() == ".csv" and "m0-baseline" in p.name for p in ev)
+    if not (have_env and have_data):
+        return Finding("WB23", "SKIP", where="evidence/",
+                       msg=f"脚本就位但实测数据缺（env.json={have_env}, 基线CSV={have_data}）"
+                           " → 不许出性能结论")
+    return Finding("WB23", "SKIP", where="evidence/",
+                   msg="脚本与数据齐全，需跑 analyze.py 核对判据与重跑偏差 ≤5%")
 
 
 def wb24(files, root, ctx):

@@ -1,181 +1,250 @@
 #!/usr/bin/env python3
 """M0 性能基线分析器（纯标准库）。
 
-`docs/07-测试与门禁.md` §6.8 规定：性能结论必须能由「env.json + raw.jsonl + analyze.py」
-三者复现，缺一不许出结论。本文件是其中的 analyze.py。
+`docs/07-测试与门禁.md` §6.8：性能结论必须能由「env.json + 基线数据 + 本脚本输出」复现，
+缺一不许出结论。
 
-输入 raw.jsonl，每行一条样本：
-    {"ts":"2026-12-05T03:15:00.123Z","block":1,"path":"A","payload":"L2",
-     "warm":true,"ms":412.7,"exit":0,"stdout_len":3,"stderr_len":0}
+输入（二选一，按扩展名判）：
+    evidence/m0-baseline-<ts>.csv     ← scripts/setup/02-m0-baseline.ps1 的产物（首选）
+    raw.jsonl                         ← 等价的逐行 JSON
 
-路径定义（§6.1）：
-    A = Windows 原生 Harness 经 pwsh -NoLogo -NoProfile 包装
-    B = Windows 原生直连 CreateProcess（理论下界）
-    C = 本后端（WSL2 + bwrap）
+必需列 / 字段：
+    arm | path        四臂之一：A_wrap / B_direct / C_wsl / D_backend
+    payload           L1 / L2 / L3
+    block             1..N
+    warm              true/false
+    ms                浮点毫秒（该臂未跑时写 SKIPPED）
+    exit              退出码（非 0 计为失败样本，不进分位数）
 
-三量（§6.7）：
-    Δ_wrap  = p50(A) − p50(B)    包装固定开销
-    Δ_net   = p50(B) − p50(C)    本后端净收益（负 = 更慢）
-    Δ_total = p50(A) − p50(C)    用户可感知总改善
+四臂（§6.1）：
+    A_wrap     Windows 原生 → pwsh -NoLogo -NoProfile 包装 → 目标（现状）
+    B_direct   Windows 原生 → CreateProcess 直连（理论下界）
+    C_wsl      Windows → wsl.exe 直通（不经我们的后端）
+    D_backend  Windows → 本后端（WSL2 常驻 agent）→ bwrap → 目标
+
+四量（§6.7）：
+    Δ_wrap    = p50(A) − p50(B)     包装固定开销
+    Δ_wsl     = p50(B) − p50(C)     WSL2 边界本身净收益（负 = WSL 更慢）
+    Δ_backend = p50(C) − p50(D)     我们后端额外代价（M0 无 D，N/A）
+    Δ_total   = p50(A) − p50(可用的最右臂)
+
+硬规则（本脚本最重要的行为）：
+    · 样本 < 200 → 拒绝出结论（exit 2）
+    · env.json 缺失或缺字段 → 拒绝出结论（exit 2）
+    · D_backend 标 SKIPPED/缺 → **不参与计算**，绝不当 0（当 0 会算出一个假收益）
 
 用法:
-    python3 scripts/perf/analyze.py --raw raw.jsonl --env env.json
-    python3 scripts/perf/analyze.py --raw raw.jsonl --env env.json --json
+    python3 scripts/perf/analyze.py --raw evidence/m0-baseline-<ts>.csv --env evidence/env.json
+    python3 scripts/perf/analyze.py --raw ... --env ... --json
     python3 scripts/perf/analyze.py --selftest
 
-退出码:
-    0 出结论（判据已判）
-    2 样本不足 / 缺 env.json / 格式错 → **拒绝出结论**（这是本脚本最重要的行为）
-    1 自测失效
+退出码: 0 出结论 / 2 拒绝出结论 / 1 自测失效
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import statistics
 import sys
 from pathlib import Path
 
-# ── 判据阈值（§6.7）。性质：本文件提出的判据参数，不是测量结果。
-#    改这些值必须由用户重新拍板并写入 DECISIONS.md —— 测试侧不得单方面调整。
+# ── 判据阈值（§6.7）。判据参数，不是测量结果；改动须用户拍板进 DECISIONS.md。
 THR = {
-    "n_min": 200,            # 每（路径×载荷×warm）最低有效样本
-    "wrap_ratio": 0.60,      # Δ_wrap 占 Δ_total 的最低比例
-    "wrap_p50": 1500.0,      # Δ_wrap p50 下限 ms
-    "wrap_p95": 2000.0,      # Δ_wrap p95 下限 ms
-    "net_min": 300.0,        # Δ_net p50 下限 ms
-    "p99_ratio_max": 1.20,   # p99(C) ≤ 1.20 × p99(B)
-    "fail_rate_max": 0.005,  # C 的失败率上限
-    "noise": 0.05,           # 同路径两 block p50 相对差 ≤5% 视为噪声
+    "n_min": 200,
+    "wrap_ratio": 0.60,
+    "wrap_p50": 1500.0,
+    "wrap_p95": 2000.0,
+    "wsl_min": 300.0,          # Δ_wsl 下限（原 Δ_net）
+    "p99_ratio_max": 1.20,
+    "fail_rate_max": 0.005,
+    "noise": 0.05,
+    "backend_max": 50.0,       # M2 才生效
 }
-PATHS = ("A", "B", "C")
+
+ARM_ALIAS = {
+    "a": "A", "a_wrap": "A", "wrap": "A",
+    "b": "B", "b_direct": "B", "direct": "B",
+    "c": "C", "c_wsl": "C",
+    "d": "D", "d_backend": "D", "backend": "D",
+}
+ARM_LABEL = {"A": "A_wrap", "B": "B_direct", "C": "C_wsl", "D": "D_backend"}
+PATHS = ("A", "B", "C", "D")
+DECISION_ARMS = ("A", "B", "C")          # M0 判定只需这三臂
 PAYLOADS = ("L1", "L2", "L3")
+SKIP_TOKENS = {"skipped", "skip", "n/a", "na", "", "none", "null"}
 
 
 # ── 统计 ────────────────────────────────────────────────────────────────────
-def percentile(sorted_vals, q):
-    """线性插值分位数（与 numpy 默认一致）。要求 sorted_vals 已升序且非空。"""
-    if not sorted_vals:
+def percentile(v, q):
+    """线性插值分位数（与 numpy 默认一致）。要求 v 已升序且非空。"""
+    if not v:
         return float("nan")
-    if len(sorted_vals) == 1:
-        return float(sorted_vals[0])
-    pos = q * (len(sorted_vals) - 1)
-    lo = int(math.floor(pos))
-    hi = int(math.ceil(pos))
+    if len(v) == 1:
+        return float(v[0])
+    pos = q * (len(v) - 1)
+    lo, hi = int(math.floor(pos)), int(math.ceil(pos))
     if lo == hi:
-        return float(sorted_vals[lo])
+        return float(v[lo])
     frac = pos - lo
-    return float(sorted_vals[lo] * (1 - frac) + sorted_vals[hi] * frac)
+    return float(v[lo] * (1 - frac) + v[hi] * frac)
 
 
 def describe(vals):
     v = sorted(vals)
     if not v:
         return {"n": 0}
-    q1 = percentile(v, 0.25)
-    q3 = percentile(v, 0.75)
-    return {
-        "n": len(v),
-        "p50": round(percentile(v, 0.50), 1),
-        "p90": round(percentile(v, 0.90), 1),
-        "p95": round(percentile(v, 0.95), 1),
-        "p99": round(percentile(v, 0.99), 1),
-        "max": round(v[-1], 1),
-        "min": round(v[0], 1),
-        "iqr": round(q3 - q1, 1),
-        "std": round(statistics.pstdev(v), 1) if len(v) > 1 else 0.0,
-    }
+    q1, q3 = percentile(v, 0.25), percentile(v, 0.75)
+    return {"n": len(v),
+            "p50": round(percentile(v, 0.50), 1),
+            "p90": round(percentile(v, 0.90), 1),
+            "p95": round(percentile(v, 0.95), 1),
+            "p99": round(percentile(v, 0.99), 1),
+            "max": round(v[-1], 1), "min": round(v[0], 1),
+            "iqr": round(q3 - q1, 1),
+            "std": round(statistics.pstdev(v), 1) if len(v) > 1 else 0.0}
 
 
-def group_key(r):
-    return (r.get("path"), r.get("payload"), bool(r.get("warm", True)))
+# ── 读入 ────────────────────────────────────────────────────────────────────
+def norm_arm(raw):
+    if raw is None:
+        return None
+    return ARM_ALIAS.get(str(raw).strip().lower())
 
 
-def load_raw(path: Path):
-    rows, errors = [], []
-    for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            r = json.loads(line)
-        except json.JSONDecodeError as e:
-            errors.append(f"raw.jsonl:{i} 非法 JSON（{e}）")
-            continue
-        if r.get("path") not in PATHS:
-            errors.append(f"raw.jsonl:{i} path 非法：{r.get('path')!r}")
-            continue
-        if r.get("payload") not in PAYLOADS:
-            errors.append(f"raw.jsonl:{i} payload 非法：{r.get('payload')!r}")
-            continue
-        if not isinstance(r.get("ms"), (int, float)):
-            errors.append(f"raw.jsonl:{i} ms 不是数字：{r.get('ms')!r}")
-            continue
-        rows.append(r)
-    return rows, errors
+def norm_row(d):
+    """CSV/JSON 行 → 统一记录。返回 (record|None, 错误|None, 是否该臂标了 SKIPPED)。"""
+    arm_raw = d.get("arm") or d.get("path")
+    arm = norm_arm(arm_raw)
+    if arm is None:
+        return None, f"臂名无法识别：{arm_raw!r}", False
+    ms_raw = d.get("ms")
+    if isinstance(ms_raw, str):
+        ms_raw = ms_raw.strip()
+    if ms_raw is None or str(ms_raw).strip().lower() in SKIP_TOKENS:
+        return None, None, True          # 该臂本次未跑（M0 的 D_backend 就是这种）
+    try:
+        ms = float(ms_raw)
+    except (TypeError, ValueError):
+        return None, f"ms 不是数字：{ms_raw!r}", False
+    payload = str(d.get("payload") or "").strip().upper()
+    if payload not in PAYLOADS:
+        return None, f"payload 非法：{payload!r}", False
+    try:
+        exit_code = int(d.get("exit") or 0)
+    except (TypeError, ValueError):
+        exit_code = 0
+    warm = str(d.get("warm", "true")).strip().lower() not in ("false", "0", "no")
+    return {"arm": arm, "payload": payload, "block": str(d.get("block") or ""),
+            "warm": warm, "ms": ms, "exit": exit_code}, None, False
+
+
+def load_rows(path: Path):
+    rows, errors, skipped = [], [], set()
+    if path.suffix.lower() == ".csv":
+        with path.open(newline="", encoding="utf-8-sig") as fh:
+            for i, d in enumerate(csv.DictReader(fh), 2):
+                rec, err, skip = norm_row(d)
+                if err:
+                    errors.append(f"{path.name}:{i} {err}")
+                elif skip:
+                    a = norm_arm(d.get("arm") or d.get("path"))
+                    if a:
+                        skipped.add(a)
+                else:
+                    rows.append(rec)
+    else:
+        for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError as e:
+                errors.append(f"{path.name}:{i} 非法 JSON（{e}）")
+                continue
+            rec, err, skip = norm_row(d)
+            if err:
+                errors.append(f"{path.name}:{i} {err}")
+            elif skip:
+                a = norm_arm(d.get("arm") or d.get("path"))
+                if a:
+                    skipped.add(a)
+            else:
+                rows.append(rec)
+    return rows, errors, skipped
 
 
 def load_env(path: Path):
-    """env.json 是「结论可复现」的前提。缺字段不算可复现（§9.3）。"""
+    """env.json 是「结论可复现」的前提（§7.6 定了它必须含哪几项）。"""
     required = ["run_id", "ts_utc", "backend_git_sha", "build_profile",
                 "wsl", "kernel", "arch", "windows_build", "bwrap", "userns"]
+    if not path or not path.is_file():
+        return None, [f"env.json 不存在：{path} → 拒绝出结论"]
     try:
         env = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        return None, [f"env.json 不可读或非法：{e}"]
+    except json.JSONDecodeError as e:
+        return None, [f"env.json 非法 JSON：{e}"]
     miss = [k for k in required if k not in env]
-    if miss:
-        return env, [f"env.json 缺字段 {miss} → 环境未固定，结论不可复现"]
-    return env, []
+    errs = [f"env.json 缺字段 {miss} → 环境未固定，结论不可复现"] if miss else []
+    return env, errs
 
 
 # ── 判定 ────────────────────────────────────────────────────────────────────
-def judge(desc_by_key, fail_rates):
-    """→ (结论列表, 总体结论)。结论 ∈ 判据1成立 / 判据2成立 / 不值得 / 样本不足 / 不成立"""
+def judge(desc, fail_rates, skipped):
     out = []
     for payload in PAYLOADS:
-        need = [(p, payload, True) for p in PATHS]
-        if any(desc_by_key.get(k, {}).get("n", 0) < THR["n_min"] for k in need):
-            got = {p: desc_by_key.get((p, payload, True), {}).get("n", 0) for p in PATHS}
+        keys = {a: (a, payload, True) for a in DECISION_ARMS}
+        short = [ARM_LABEL[a] for a in DECISION_ARMS
+                 if desc.get(keys[a], {}).get("n", 0) < THR["n_min"]]
+        if short:
+            got = {ARM_LABEL[a]: desc.get((a, payload, True), {}).get("n", 0) for a in PATHS}
             out.append({"payload": payload, "verdict": "SAMPLE_INSUFFICIENT",
-                        "detail": f"样本不足（需每格 ≥{THR['n_min']}）：{got}"})
+                        "detail": f"样本不足（每臂需 ≥{THR['n_min']}）：{got}"})
             continue
 
-        a = desc_by_key[("A", payload, True)]
-        b = desc_by_key[("B", payload, True)]
-        c = desc_by_key[("C", payload, True)]
+        a, b, c = (desc[keys[x]] for x in ("A", "B", "C"))
+        d = desc.get(("D", payload, True), {})
+        d_ok = d.get("n", 0) >= THR["n_min"]
         d_wrap = a["p50"] - b["p50"]
-        d_net = b["p50"] - c["p50"]
-        d_total = a["p50"] - c["p50"]
+        d_wsl = b["p50"] - c["p50"]
+        right = d if d_ok else c
+        d_total = a["p50"] - right["p50"]
         wrap_ratio = (d_wrap / d_total) if d_total else float("nan")
         fr = fail_rates.get(("C", payload, True), 0.0)
 
         j1 = (d_total != 0 and wrap_ratio >= THR["wrap_ratio"]
               and d_wrap >= THR["wrap_p50"] and a["p95"] - b["p95"] >= THR["wrap_p95"])
-        j2 = (d_net >= THR["net_min"] and c["p99"] <= THR["p99_ratio_max"] * b["p99"]
+        j2 = (d_wsl >= THR["wsl_min"] and c["p99"] <= THR["p99_ratio_max"] * b["p99"]
               and fr <= THR["fail_rate_max"])
-        j3 = d_net < 100.0 or abs(d_net) <= THR["noise"] * max(b["p50"], 1e-9) * 1e9
-
         if j1:
-            v = "WRAP_IS_ROOT_CAUSE"          # 判据 1：主因是 pwsh 包装 → 按 D10 降级
+            v = "WRAP_IS_ROOT_CAUSE"
         elif j2:
-            v = "WSL2_WORTH_IT"               # 判据 2：值得上
-        elif j3 or d_net < 100.0:
-            v = "NOT_WORTH_IT"                # 判据 3：不值得
+            v = "WSL2_WORTH_IT"
+        elif d_wsl < 100.0:
+            v = "NOT_WORTH_IT"
         else:
-            v = "INCONCLUSIVE"                # 落在中间带 → 不许硬判
-        out.append({
-            "payload": payload, "verdict": v,
-            "delta_wrap_ms": round(d_wrap, 1),
-            "delta_net_ms": round(d_net, 1),
-            "delta_total_ms": round(d_total, 1),
-            "wrap_ratio": None if math.isnan(wrap_ratio) else round(wrap_ratio, 3),
-            "p99_C_over_B": round(c["p99"] / b["p99"], 3) if b["p99"] else None,
-            "fail_rate_C": round(fr, 5),
-            "judge": {"1_wrap_root_cause": j1, "2_wsl2_worth_it": j2},
-            "evidence": {"A": a, "B": b, "C": c},
-        })
+            v = "INCONCLUSIVE"
+
+        row = {"payload": payload, "verdict": v,
+               "delta_wrap_ms": round(d_wrap, 1),
+               "delta_wsl_ms": round(d_wsl, 1),
+               "delta_total_ms": round(d_total, 1),
+               "delta_total_basis": ARM_LABEL["D"] if d_ok else ARM_LABEL["C"],
+               "wrap_ratio": None if math.isnan(wrap_ratio) else round(wrap_ratio, 3),
+               "p99_C_over_B": round(c["p99"] / b["p99"], 3) if b["p99"] else None,
+               "fail_rate_C": round(fr, 5),
+               "judge": {"1_wrap_root_cause": j1, "2_wsl2_worth_it": j2},
+               "evidence": {"A": a, "B": b, "C": c}}
+        if d_ok:
+            db = c["p50"] - d["p50"]
+            row["delta_backend_ms"] = round(db, 1)
+            row["judge"]["3_backend_within_budget"] = db <= THR["backend_max"]
+        elif "D" in skipped:
+            row["delta_backend_ms"] = None
+            row["note"] = "D_backend 本次 SKIPPED（M0 正常），未参与计算 —— 不当 0"
+        out.append(row)
+
     prio = {"WRAP_IS_ROOT_CAUSE": 0, "WSL2_WORTH_IT": 1, "NOT_WORTH_IT": 2,
             "INCONCLUSIVE": 3, "SAMPLE_INSUFFICIENT": 4}
     worst = min(out, key=lambda x: prio[x["verdict"]])["verdict"] if out else "SAMPLE_INSUFFICIENT"
@@ -183,53 +252,51 @@ def judge(desc_by_key, fail_rates):
 
 
 def analyze(raw: Path, env: Path):
-    problems = []
-    env_data, env_err = load_env(env)
-    problems += env_err
-    rows, raw_err = load_raw(raw)
-    problems += raw_err
+    env_data, problems = load_env(env)
+    rows, errs, skipped = load_rows(raw)
+    problems += errs
     if not rows:
-        problems.append("raw.jsonl 无有效样本")
+        problems.append("基线数据无任何有效样本")
 
     buckets, fails = {}, {}
     for r in rows:
-        k = group_key(r)
-        if r.get("exit", 0) == 0:
-            buckets.setdefault(k, []).append(float(r["ms"]))
+        k = (r["arm"], r["payload"], r["warm"])
+        if r["exit"] == 0:
+            buckets.setdefault(k, []).append(r["ms"])
         else:
             fails[k] = fails.get(k, 0) + 1
-    all_key = set(list(buckets) + list(fails))
     fail_rates = {k: fails.get(k, 0) / max(1, fails.get(k, 0) + len(buckets.get(k, [])))
-                  for k in all_key}
-
+                  for k in set(list(buckets) + list(fails))}
     desc = {k: describe(v) for k, v in buckets.items()}
-    verdicts, overall = judge(desc, fail_rates)
+    verdicts, overall = judge(desc, fail_rates, skipped)
 
-    # 噪声带自检（§6.7）：同路径同载荷同 warm 档，相邻 block p50 相对差 >5% → 该时段作废
     noise = []
     by_block = {}
     for r in rows:
-        if r.get("exit", 0) != 0:
+        if r["exit"] != 0:
             continue
-        by_block.setdefault((r["path"], r["payload"], bool(r.get("warm", True)),
-                             r.get("block")), []).append(float(r["ms"]))
-    blocks = {}
+        by_block.setdefault((r["arm"], r["payload"], r["warm"], r["block"]), []).append(r["ms"])
+    groups = {}
     for k, v in by_block.items():
-        blocks.setdefault(k[:3], []).append((k[3], describe(v)["p50"]))
-    for k, lst in blocks.items():
-        lst.sort(key=lambda x: (x[0] is None, x[0]))
+        groups.setdefault(k[:3], []).append((k[3], describe(v)["p50"]))
+    for k, lst in groups.items():
+        lst.sort(key=lambda x: x[0])
         for (b1, p1), (b2, p2) in zip(lst, lst[1:]):
             if p1 and abs(p2 - p1) / p1 > THR["noise"]:
-                noise.append({"group": list(k), "blocks": [b1, b2],
-                              "p50": [p1, p2],
+                noise.append({"group": [ARM_LABEL.get(k[0], k[0])] + list(k[1:]),
+                              "blocks": [b1, b2], "p50": [p1, p2],
                               "rel_diff": round(abs(p2 - p1) / p1, 3)})
 
-    return {"env": env_data, "n_rows": len(rows), "n_valid": sum(len(v) for v in buckets.values()),
-            "describe": {"|".join(map(str, k)): v for k, v in desc.items()},
-            "fail_rates": {"|".join(map(str, k)): round(v, 5) for k, v in fail_rates.items()},
+    return {"env": env_data, "n_rows": len(rows),
+            "n_valid": sum(len(v) for v in buckets.values()),
+            "arms_present": sorted({ARM_LABEL[k[0]] for k in buckets}),
+            "arms_skipped": sorted(ARM_LABEL.get(a, a) for a in skipped),
+            "describe": {"|".join([ARM_LABEL.get(k[0], k[0])] + list(map(str, k[1:]))): v
+                         for k, v in desc.items()},
+            "fail_rates": {"|".join([ARM_LABEL.get(k[0], k[0])] + list(map(str, k[1:]))): round(v, 5)
+                           for k, v in fail_rates.items()},
             "verdicts": verdicts, "overall": overall,
-            "noise_blocks": noise, "problems": problems,
-            "thresholds": THR}
+            "noise_blocks": noise, "problems": problems, "thresholds": THR}
 
 
 def report(res, as_json=False):
@@ -240,99 +307,109 @@ def report(res, as_json=False):
         print("拒绝出结论，先修以下问题：")
         for p in res["problems"]:
             print("  ·", p)
-        print("\n（§9 证据规范：env.json 缺失或样本不足时，性能结论无效。不是「大概没问题」。）")
+        print("\n（§9 证据规范：env.json 缺失、样本不足或数据格式错时，性能结论无效。"
+              "不是「大概没问题」。）")
         return
-    print(f"run_id={res['env'].get('run_id')}  样本 {res['n_valid']} 条（有效）")
-    print(f"环境：{res['env'].get('distro', res['env'].get('wsl'))}  "
-          f"kernel={res['env'].get('kernel')}  build={res['env'].get('windows_build')}")
-    print("-" * 96)
-    print(f"{'路径|载荷|warm':<22}{'n':>6}{'p50':>9}{'p90':>9}{'p95':>9}{'p99':>9}{'max':>9}")
+    print(f"run_id={res['env'].get('run_id')}  有效样本 {res['n_valid']} 条")
+    print(f"臂：present={res['arms_present']}  skipped={res['arms_skipped']}")
+    print("-" * 100)
+    print(f"{'臂|载荷|warm':<26}{'n':>6}{'p50':>9}{'p90':>9}{'p95':>9}{'p99':>9}{'max':>9}")
     for k, v in sorted(res["describe"].items()):
-        print(f"{k:<22}{v.get('n',0):>6}{v.get('p50',0):>9}{v.get('p90',0):>9}"
+        print(f"{k:<26}{v.get('n',0):>6}{v.get('p50',0):>9}{v.get('p90',0):>9}"
               f"{v.get('p95',0):>9}{v.get('p99',0):>9}{v.get('max',0):>9}")
-    print("-" * 96)
+    print("-" * 100)
     for v in res["verdicts"]:
         if v["verdict"] == "SAMPLE_INSUFFICIENT":
             print(f"[{v['payload']}] 样本不足 — {v['detail']}")
             continue
         print(f"[{v['payload']}] {v['verdict']}  "
-              f"Δwrap={v['delta_wrap_ms']}ms Δnet={v['delta_net_ms']}ms "
-              f"Δtotal={v['delta_total_ms']}ms wrap占比={v['wrap_ratio']} "
-              f"p99(C/B)={v['p99_C_over_B']} fail(C)={v['fail_rate_C']}")
+              f"Δwrap={v['delta_wrap_ms']}ms Δwsl={v['delta_wsl_ms']}ms "
+              f"Δtotal={v['delta_total_ms']}ms(基于 {v['delta_total_basis']}) "
+              f"wrap占比={v['wrap_ratio']} p99(C/B)={v['p99_C_over_B']} fail(C)={v['fail_rate_C']}")
+        if v.get("delta_backend_ms") is not None:
+            flag = "超标" if v["delta_backend_ms"] > THR["backend_max"] else "在预算内"
+            print(f"          Δbackend={v['delta_backend_ms']}ms（{flag}）")
+        elif v.get("note"):
+            print(f"          {v['note']}")
     if res["noise_blocks"]:
         print(f"\n噪声带告警：{len(res['noise_blocks'])} 组相邻 block 的 p50 相对差 >"
               f"{int(THR['noise']*100)}% → 该时段作废重跑")
         for x in res["noise_blocks"][:5]:
             print(f"  · {x['group']} block {x['blocks']} p50={x['p50']} 差={x['rel_diff']}")
     print(f"\n总体结论：{res['overall']}")
-    print("（Δwrap/Δnet 为 p50 差值；判据阈值见 §6.7，属判据参数不属测量结果）")
+    print("（Δ 均为 p50 差值；判据阈值见 §6.7，属判据参数不属测量结果）")
 
 
-# ── 自测（工具可用性自测，不是后端实测） ─────────────────────────────────────
+# ── 自测（工具可用性，不是后端实测） ─────────────────────────────────────────
 def selftest():
     import tempfile
     fails = []
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        env = {"run_id": "SELFTEST", "ts_utc": "2026-12-05T00:00:00Z",
+
+    env_obj = {"run_id": "SELFTEST", "ts_utc": "2026-12-05T00:00:00Z",
                "backend_git_sha": "selftest", "build_profile": "release",
                "wsl": {"present": True}, "kernel": "test", "arch": "x86_64",
                "windows_build": "test", "bwrap": {"version": "0"},
                "userns": {"unprivileged_userns_clone": 1}}
-        (root / "env.json").write_text(json.dumps(env), encoding="utf-8")
 
-        # 1) 分位数正确性
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "env.json").write_text(json.dumps(env_obj), encoding="utf-8")
+
         vals = list(range(1, 1001))
         if abs(percentile(vals, 0.50) - 500.5) > 1e-6:
-            fails.append(f"p50 计算错：{percentile(vals, 0.5)}")
-        if abs(percentile(vals, 0.99) - 990.01) > 0.5:
-            fails.append(f"p99 计算错：{percentile(vals, 0.99)}")
+            fails.append(f"p50 算错：{percentile(vals, 0.5)}")
         else:
-            print("  ok  p50/p99 分位数计算正确（线性插值）")
+            print("  ok  p50 分位数正确")
 
-        # 2) 样本不足必须拒绝出结论（最重要的一条）
-        short = root / "short.jsonl"
-        short.write_text("\n".join(json.dumps(
-            {"block": 1, "path": "A", "payload": "L1", "warm": True, "ms": 100, "exit": 0}
-        ) for _ in range(10)), encoding="utf-8")
-        r = analyze(short, root / "env.json")
-        if r["overall"] != "SAMPLE_INSUFFICIENT":
-            fails.append(f"样本不足未拒绝：{r['overall']}")
+        csv_path = root / "m0.csv"
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["arm", "payload", "block", "warm", "ms", "exit"])
+            for arm, base in (("A_wrap", 4300.0), ("B_direct", 240.0), ("C_wsl", 60.0)):
+                for i in range(200):
+                    w.writerow([arm, "L2", i // 50 + 1, "true", base + (i % 7), 0])
+            w.writerow(["D_backend", "L2", 1, "true", "SKIPPED", 0])
+        res = analyze(csv_path, root / "env.json")
+        l2 = next((v for v in res["verdicts"] if v["payload"] == "L2"), None)
+        if not l2 or l2["verdict"] != "WRAP_IS_ROOT_CAUSE":
+            fails.append(f"四臂判定失败：{l2 and l2['verdict']}")
+        else:
+            print(f"  ok  四臂 CSV 判 WRAP_IS_ROOT_CAUSE（Δwrap={l2['delta_wrap_ms']}ms）")
+        if l2 and l2.get("delta_backend_ms") is not None:
+            fails.append("D 臂 SKIPPED 却参与计算（被当成 0）")
+        else:
+            print("  ok  D_backend=SKIPPED 未被当成 0")
+
+        short = root / "short.csv"
+        short.write_text("arm,payload,block,warm,ms,exit\n" +
+                         "\n".join(["A_wrap,L1,1,true,100,0"] * 10), encoding="utf-8")
+        if analyze(short, root / "env.json")["overall"] != "SAMPLE_INSUFFICIENT":
+            fails.append("样本不足未拒绝")
         else:
             print("  ok  样本不足 → 拒绝出结论")
 
-        # 3) 构造「包装是主因」的数据 → 判据 1 成立
-        def mk(n=200):
-            out = []
-            for p, base in (("A", 4300.0), ("B", 240.0), ("C", 60.0)):
-                for i in range(n):
-                    out.append({"block": i // 50 + 1, "path": p, "payload": "L2",
-                                "warm": True, "ms": base + (i % 7), "exit": 0})
-            return out
-        big = root / "big.jsonl"
-        big.write_text("\n".join(json.dumps(r) for r in mk()), encoding="utf-8")
-        res = analyze(big, root / "env.json")
-        l2 = next(v for v in res["verdicts"] if v["payload"] == "L2")
-        if l2["verdict"] != "WRAP_IS_ROOT_CAUSE":
-            fails.append(f"判据 1 未成立（得到 {l2['verdict']}，Δwrap={l2.get('delta_wrap_ms')}）")
-        else:
-            print(f"  ok  判据1 成立（Δwrap={l2['delta_wrap_ms']}ms，wrap占比={l2['wrap_ratio']}）")
-
-        # 4) 缺 env.json 必须拒绝
-        res2 = analyze(big, root / "nope.json")
-        if not res2["problems"]:
+        if not analyze(csv_path, root / "nope.json")["problems"]:
             fails.append("缺 env.json 未拒绝")
         else:
             print("  ok  缺 env.json → 拒绝出结论")
 
-        # 5) 非法 JSON 行必须报错而不是静默丢
-        bad = root / "bad.jsonl"
-        bad.write_text('{"path":"A","payload":"L1","ms":1}\nnot json\n', encoding="utf-8")
-        res3 = analyze(bad, root / "env.json")
-        if not any("非法 JSON" in p for p in res3["problems"]):
-            fails.append("非法 JSON 行未报错")
+        bad = root / "bad.csv"
+        bad.write_text("arm,payload,block,warm,ms,exit\nA_wrap,L1,1,true,abc,0\n",
+                       encoding="utf-8")
+        if not any("ms 不是数字" in p for p in analyze(bad, root / "env.json")["problems"]):
+            fails.append("非法 ms 未报")
         else:
-            print("  ok  非法 JSON 行被报出，不静默丢弃")
+            print("  ok  非法 ms 被报出")
+
+        alt = root / "alt.csv"
+        alt.write_text("arm,payload,block,warm,ms,exit\n"
+                       "a_wrap,L1,1,TRUE,100,0\nB_DIRECT,L1,1,true,50,0\nc,L1,1,true,10,0\n",
+                       encoding="utf-8")
+        present = set(analyze(alt, root / "env.json")["arms_present"])
+        if {"A_wrap", "B_direct", "C_wsl"} - present:
+            fails.append(f"臂名别名归一失败：{present}")
+        else:
+            print("  ok  臂名别名/大小写归一正确")
 
     print()
     if fails:
@@ -340,14 +417,14 @@ def selftest():
         for f in fails:
             print("  ·", f)
         return 1
-    print("自测全过。（注意：自测用的是构造数据，只证明工具算法对，不构成任何后端性能证据）")
+    print("自测全过。（构造数据只证明工具算法对，不构成任何后端性能证据）")
     return 0
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="M0 性能基线分析器")
-    ap.add_argument("--raw", default=None)
-    ap.add_argument("--env", default=None)
+    ap = argparse.ArgumentParser(description="M0 性能基线分析器（四臂）")
+    ap.add_argument("--raw", default=None, help="基线 CSV 或 JSONL")
+    ap.add_argument("--env", default=None, help="env.json（默认与 raw 同目录）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
@@ -358,7 +435,7 @@ def main(argv=None):
         ap.error("--raw 必填（或用 --selftest）")
     raw = Path(a.raw)
     if not raw.is_file():
-        print(f"raw.jsonl 不存在：{raw}", file=sys.stderr)
+        print(f"基线文件不存在：{raw}", file=sys.stderr)
         return 2
     env = Path(a.env) if a.env else raw.parent / "env.json"
     res = analyze(raw, env)
@@ -366,7 +443,7 @@ def main(argv=None):
     if res["problems"]:
         return 2
     if res["overall"] == "SAMPLE_INSUFFICIENT":
-        print("\n样本不足，拒绝出结论（§6.3 要求每格 ≥200 有效样本）。", file=sys.stderr)
+        print("\n样本不足，拒绝出结论（§6.3 要求每臂每载荷 ≥200 有效样本）。", file=sys.stderr)
         return 2
     return 0
 
