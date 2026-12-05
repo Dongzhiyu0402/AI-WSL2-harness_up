@@ -113,7 +113,9 @@ $envObj = [ordered]@{
     }
     interop         = [ordered]@{ binfmt_wslinterop = $k['BINFMT_WSLINTEROP'] }
 }
-($envObj | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $envPath -Encoding UTF8
+# 必须写 UTF-8 无 BOM：PS 5.1 的 Set-Content -Encoding UTF8 会写 BOM，
+# 而 JSON 解析器不容忍 BOM（第一次真机就是因此被 analyze.py 拒了）。
+[System.IO.File]::WriteAllText($envPath, ($envObj | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "[env] -> $envPath" -ForegroundColor DarkGray
 
 # ── 3. workload 夹具 ─────────────────────────────────────────────────
@@ -138,15 +140,17 @@ function Get-Arms {
             )
         }
         'L2' {
+            # A 臂不用 cmd 嵌套（实测嵌套引号会把命令写坏、exit=1，于是"计时了但没执行"）。
+            # 用 PS 自己读文件大小，语义与 B 臂的 `for %f in (...) do @echo %~zf` 等价。
             return @(
-                @{ Arm='A_wrap';   File=$pwshExe; Args="-NoLogo -NoProfile -Command `"cmd.exe /c `"for %f in (`"$winFile`") do @echo %~zf`"`"" }
+                @{ Arm='A_wrap';   File=$pwshExe; Args="-NoLogo -NoProfile -Command `"(Get-Item '$winFile').Length`"" }
                 @{ Arm='B_direct'; File=$cmdPath; Args="/c `"for %f in (`"$winFile`") do @echo %~zf`"" }
                 @{ Arm='C_wsl';    File=$wslPath; Args="-d $Distro -- bash -lc `"wc -c < /tmp/wbm0_in.bin`"" }
             )
         }
         'L3' {
             return @(
-                @{ Arm='A_wrap';   File=$pwshExe; Args="-NoLogo -NoProfile -Command `"cmd.exe /c echo x> `"$winOut`"`"" }
+                @{ Arm='A_wrap';   File=$pwshExe; Args="-NoLogo -NoProfile -Command `"[IO.File]::WriteAllText('$winOut','x')`"" }
                 @{ Arm='B_direct'; File=$cmdPath; Args="/c echo x> `"$winOut`"" }
                 @{ Arm='C_wsl';    File=$wslPath; Args="-d $Distro -- bash -lc `"printf x > /tmp/wbm0_out.bin`"" }
             )
@@ -191,6 +195,8 @@ $rawWriter = New-Object System.IO.StreamWriter($rawPath, $false, [System.Text.UT
 $csvLines = New-Object System.Collections.Generic.List[string]
 $csvLines.Add('arm,payload,block,warm,ms,exit')
 $cells = @{}
+$fails = @{}   # 非 0 退出不计入分位数：那是一次"计时了但命令没跑成"的样本，
+               # 混进 p50 会得到一个好看但无意义的数字（第一次真机就踩了这个）。
 
 foreach ($payload in @('L1','L2','L3')) {
     $arms = Get-Arms -Payload $payload
@@ -206,7 +212,8 @@ foreach ($payload in @('L1','L2','L3')) {
             if (-not $cells.ContainsKey($key)) { $cells[$key] = New-Object System.Collections.Generic.List[double] }
             for ($j=0; $j -lt $take; $j++) {
                 $r = Invoke-One -Arm $arm
-                $cells[$key].Add($r.ms)
+                if ($r.exit -eq 0) { $cells[$key].Add($r.ms) }
+                else { if (-not $fails.ContainsKey($key)) { $fails[$key] = 0 }; $fails[$key]++ }
                 $csvLines.Add(("{0},{1},{2},true,{3},{4}" -f $arm.Arm, $payload, $block, $r.ms, $r.exit))
                 $rawWriter.WriteLine(('{{"arm":"{0}","payload":"{1}","block":{2},"ms":{3},"exit":{4}}}' -f $arm.Arm, $payload, $block, $r.ms, $r.exit))
             }
@@ -226,6 +233,7 @@ foreach ($key in ($cells.Keys | Sort-Object)) {
     $t = $cells[$key]
     $rows += [pscustomobject]@{
         payload = $parts[0]; arm = $parts[1]; n = $t.Count
+        fails = $(if ($fails.ContainsKey($key)) { $fails[$key] } else { 0 })
         p50 = (Percentile $t 50); p95 = (Percentile $t 95); p99 = (Percentile $t 99)
         min = [Math]::Round(($t | Measure-Object -Minimum).Minimum, 1)
         max = [Math]::Round(($t | Measure-Object -Maximum).Maximum, 1)
@@ -256,11 +264,11 @@ $summary = [ordered]@{
     d_backend    = "SKIPPED（常驻后端尚未实现；analyze.py 认缺失即 SKIPPED，不当 0）"
     authority    = "权威判读由 scripts/perf/analyze.py 给出；本文件 deltas 仅供快速肉眼"
 }
-($summary | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $summaryPath -Encoding UTF8
+[System.IO.File]::WriteAllText($summaryPath, ($summary | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
 
 # ── 6. 控制台 ───────────────────────────────────────────────────────
 Write-Host ""
-$rows | Select-Object payload, arm, n, p50, p95, p99, min, max | Format-Table -AutoSize | Out-String | Write-Host
+$rows | Select-Object payload, arm, n, fails, p50, p95, p99, min, max | Format-Table -AutoSize | Out-String | Write-Host
 Write-Host "===== 快速判读（正式结论请看 analyze.py）=====" -ForegroundColor Cyan
 if ($null -ne $d['L1_wrap_ms']) {
     $w = $d['L1_wrap_ms']
