@@ -159,10 +159,13 @@ if ($grepOk) {
 }
 
 if ($Only.Count -gt 0) {
+    # 注意：用 -File 调用时 `-Only tar,grep` 传进来是**一个字符串** "tar,grep"，
+    # 不会自动变成两个元素。所以必须自己按逗号拆，否则过滤结果永远是 0 条。
+    $onlyList = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
     $before = $cases.Count
-    $cases = @($cases | Where-Object { $Only -contains $_.Name })
-    Write-Host ("      只跑指定命令：{0}（原 {1} 条 → {2} 条）" -f ($Only -join ','), $before, $cases.Count) -ForegroundColor DarkGray
-    if ($cases.Count -eq 0) { throw "-Only 指定的命令一条都不匹配，可用：list/gitst/gitlog/tar/grep" }
+    $cases = @($cases | Where-Object { $onlyList -contains $_.Name })
+    Write-Host ("      只跑指定命令：{0}（原 {1} 条 → {2} 条）" -f ($onlyList -join ','), $before, $cases.Count) -ForegroundColor DarkGray
+    if ($cases.Count -eq 0) { throw ("-Only 指定的命令一条都不匹配（收到：{0}），可用：list/gitst/gitlog/tar/grep" -f ($onlyList -join ',')) }
 }
 
 function Percentile($arr, $p) {

@@ -1349,6 +1349,117 @@ fn route(p: &str, cwd: Option<&str>, bound_distro: &str, policy: &Policy)
 | 仅发行版名/UNC host 比较 | 先做 NFC 再比较 | 用户可能从别处粘贴组合字符 |
 | 非 UTF-8 文件名 | `fs.list` 返回 `name_b64`；`fs.*` 接受 `path_b64` | JSON 只能承载 UTF-8；MVP 遇非 UTF-8 → `BAD_PATH`，M2 补 `_b64` 变体 |
 
+### 5.6 exec 的平面分流（按 op 类型，不按路径）
+
+> §5.1–§5.5 回答的是「**这个路径属于哪一边**」。本节回答另一个正交问题：「**这个工作量适合在哪一边做**」。两者都要过，任一判 host 就走宿主。
+
+#### 5.6.1 为什么需要分流（M0/L4 实测的硬结论）
+
+`analyze.py` 判 **NO_SPEEDUP**，关键归因是一条：**跨边界后的 75–78 ms 几乎不随任务量变化**——递归枚举 2010 文件、读 git index、数 commit 是三件不同量级的事，耗时几乎一样。这说明测到的是「起进程 + 穿边界」的**固定成本**，任务本身可忽略。
+
+**因此：常驻连接不是优化项，而是判短命令死刑的那道门。** 短命令（`git status`、`ls`、`node -v`）进 Linux 一定亏；IO 密集任务（`tar -cf`、全仓 `grep`）进 Linux 明显赚（C/B = 0.43 / 0.59）。
+
+所以 MVP 的结论不是"全量搬到 Linux"，而是**按 op 类型分流**：短/元数据类留宿主，IO 密集类进 distro。
+
+#### 5.6.2 分类来源：显式 hint + 可配置规则表，禁止运行时猜测
+
+**硬纪律：不做运行时猜测**（不按时长自适应、不按文件数探测、不"先跑一次看看多久"）。理由：猜测的失败模式是"用户莫名变慢"且无法解释，比一刀切更糟。
+
+分类优先级（**高到低，命中即停**）：
+
+| 序 | 来源 | 谁给 | 说明 |
+|---|---|---|---|
+| 1 | `exec_class` 显式值 | 调用方 | `"host"` / `"distro"` 为强制；`short` / `io_bulk` / `unknown` 为语义类 |
+| 2 | `hello.router.rules` 的 `argv0` 规则 | 后端下发，调用方可覆写 | 见 §5.6.3 的匹配规则 |
+| 3 | `hello.router.defaults` | 后端下发 | **默认 `"host"`** |
+| 4 | 兜底 | — | `"host"` |
+
+**默认必须是 `host`（白名单语义）**。理由见 §5.6.4 的误判成本不对称：把短命令误判进 Linux，用户立刻感知变慢；把 IO 密集误判留宿主，用户只是没变快（而"没变快"本来就是当前已冻结的对外口径，D33）。
+
+#### 5.6.3 `hello.router` 的字段（后端必须报，适配器据此本地决策）
+
+```json
+"router": {
+  "policy_version": "1",
+  "classes": [
+    {"class":"short",   "plane":"host",
+     "distro_p50_ms": 76.2, "ratio_vs_host": null,
+     "measured": {"source":"L4","n":20,"date":"2026-12","note":"固定成本主导，不随任务量变化"}},
+    {"class":"io_bulk", "plane":"distro",
+     "distro_p50_ms": 103.1, "ratio_vs_host": 0.43,
+     "measured": {"source":"L4","n":20,"date":"2026-12","note":"tar -cf 场景"}},
+    {"class":"unknown", "plane":"host", "distro_p50_ms": null, "ratio_vs_host": null,
+     "measured": null}
+  ],
+  "rules": [
+    {"argv0":"git",  "subcmd_in":["status","rev-parse","branch","log","diff"],
+     "class":"short"},
+    {"argv0":"tar",  "class":"io_bulk"},
+    {"argv0":"grep", "class":"io_bulk"},
+    {"argv0":"rg",   "class":"io_bulk"}
+  ],
+  "defaults": {"exec":"host", "fs_read":null, "fs_write":null, "fs_list":null},
+  "fs_thresholds": {"read_inline_bytes":null, "write_inline_bytes":null,
+                    "note":"null = 未实测，调用方必须按 host 处理；L5 实测后回填"}
+}
+```
+
+字段规则：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|---|---|
+| `policy_version` | string | 是 | — | 规则表版本。**变更必须递增**，适配器缓存据此失效 |
+| `classes[].class` | enum | 是 | — | `short` / `io_bulk` / `build` / `unknown` |
+| `classes[].plane` | enum | 是 | — | 该类的推荐平面 |
+| `classes[].distro_p50_ms` | int\|null | 是 | `null` | **未实测必须写 `null`，不许填估计值** |
+| `classes[].ratio_vs_host` | float\|null | 是 | `null` | 同上 |
+| `classes[].measured` | object\|null | 是 | `null` | `{source,n,date,note}`，证据可追溯 |
+| `rules[].argv0` | string | 是 | — | 见下方匹配规则 |
+| `rules[].subcmd_in` | string[]\|null | 否 | `null` | 仅当 `argv[1]` 命中才生效（`git status` vs `git gc` 的关键） |
+| `defaults.*` | enum | 是 | `"host"` | 未命中规则时的平面 |
+| `fs_thresholds.*` | int\|null | 是 | `null` | `null` = 未实测，**调用方必须按 host 处理** |
+
+**`argv0` 匹配规则（写死，避免各家适配器各写一套）**：
+
+1. 取 `basename(argv[0])`；剥尾部 `.exe`（Windows 侧常见）；
+2. 剥包裹引号；**不做任何 PATH 解析、不做 glob、不认别名**；
+3. **大小写不敏感**（Windows 侧命令名天然不敏感，写 `Git` 也要命中）；
+4. 精确相等才算命中，**不支持前缀/通配**（`git-*` 这类通配会误命中 `git-lfs`）；
+5. `argv[0]` 含路径分隔符，或以 `.sh`/`.ps1`/`.bat`/`.cmd`/`.js`/`.py` 结尾 → 判 `unknown`（→ host），**不查规则表**。
+
+#### 5.6.4 按 `argv[0]` 归类的七个坑（这是这套方案最脆弱的地方）
+
+| # | 坑 | 后果 | 对策 |
+|---|---|---|---|
+| 1 | **`argv[0]` 是程序名，不是工作量**。`git status`（短）与 `git gc` / `git clone`（长）；`npm test` 与 `npm ci`；`docker ps` 与 `docker build`——同一个 `argv[0]` 覆盖毫秒到分钟 | 规则只能到"程序族"粒度，族内量级差 1000 倍 | **必须支持 `subcmd_in`**，只按 `argv0` 一定错。对没有稳定子命令语义的程序，宁可不加规则 |
+| 2 | `shell:true` 时 `argv[0]` 是 `sh`/`bash`/`pwsh`，规则全失效 | 规则静默不命中 → 走 host（安全，但等于 `shell:true` 的命令永远不会进 distro） | **`shell:true` 强制 `unknown`→host**，且要求调用方必须显式给 `exec_class` 才能进 distro |
+| 3 | `argv[0]` 可能是任意路径或 wrapper：`/usr/bin/git`、`C:\Program Files\Git\bin\git.exe`、`npx tsc`、`node ./node_modules/.bin/vite`、`make` 内部再调 `gcc` | 规则漏命中或误命中；wrapper 场景下真实工作量由内层决定，外层看不出来 | 按 §5.6.3 第 5 条判 `unknown`；**wrapper 类（`npx`/`node`/`make`/`npm`）不进白名单** |
+| 4 | `argv[0]` 来自模型输出，大小写与引号不可控 | `Git`、`"git"` 漏命中 | 大小写不敏感 + 剥引号 + 剥 `.exe` |
+| 5 | 组合命令（`git status && tar -cf x`）一个 op 里两种类型 | 无法归类 | `shell:true` 已排除（坑 2）；`argv` 数组形式下本来就是两条 op，天然分开 |
+| 6 | **误判成本不对称**：短→distro = 用户立刻感到慢（可感知、会投诉）；长→host = 用户只是没变快（不可感知） | 一次错误规则就能毁掉产品口碑 | **默认 host、白名单语义**；新增规则必须附实测证据（`measured` 非 null） |
+| 7 | 规则表会漂移：加一条 `{"argv0":"rm"}` 就让 `rm -rf` 进 distro；若它删的是 `/mnt` 路径则灾难 | 规则与路径分流打架 | **路径分流优先于类型分流**：即使 `class:"distro"`，只要 cwd 或任一 argv 里出现 win32 平面路径 → 强制回 host。类型分流只回答"适合哪边"，不回答"能不能访问" |
+
+**第 6 与第 7 条是硬约束，写进代码注释。**
+
+#### 5.6.5 `exec_class` 字段与错误码
+
+`exec` 新增字段：
+
+```json
+{"exec_class": "unknown"}   // "host" | "distro" | "short" | "io_bulk" | "build" | "unknown"，默认 "unknown"
+```
+
+| 情形 | 行为 |
+|---|---|
+| 调用方给 `"host"` | 适配器**根本不该发这个 op**。若发了，后端记录审计日志 `{"ev":"class_mismatch","expect":"host"}` 并**照常执行**（后端不替调用方做平面决策，但留痕以便发现适配器 bug） |
+| 调用方给 `"distro"` 但 `sandbox_dead=true` | `SANDBOX_UNAVAILABLE`（既有行为，不变） |
+| 给了非法枚举值 | `INVALID_PARAMS` + `detail.field:"exec_class"` |
+| 未给 / `"unknown"` | 后端不参与判定；仅按 `hello.router.defaults` 在审计日志里提示 |
+
+**没有新增错误码**。分流失败不是错误，是选错了平面——这属于适配器的决策质量问题，用审计日志发现，不用错误码阻断。
+
+**`exec_class` 只是审计标签，不改变后端行为**。原因：后端不具备判断"宿主侧有多快"的信息（它看不见 Windows）。判断必须发生在适配器侧，`hello.router` 提供数据，适配器做决定。后端替它决定就会做成两次猜测叠加。
+
 ---
 
 ## 6. 性能设计
@@ -1359,17 +1470,25 @@ fn route(p: &str, cwd: Option<&str>, bound_distro: &str, policy: &Policy)
 
 | 指标 | 目标 | 上限 | 状态 | 测量方法 |
 |---|---|---|---|---|
-| `wsl.exe -d X --exec true` 往返 P95 | ≤ 400 ms | 800 ms | **待 M0 实测校准** | 200 次采样，报 P50/P95/P99 |
+| 跨边界固定成本（一次 `wsl.exe` 往返 + 空载荷，**C 臂**） | ≤ 100 ms | 400 ms | **已实测 p50 = 75.4 ms**（N=200，WSL2 6.18.33.1 / Ubuntu-24.04）；**p95 未采集** | M0 `02-m0-baseline` C 臂 |
+| 宿主原生直连（**B 臂**，作对照基线，非本项目产物） | — | — | **已实测 p50 = 16.5 ms**（N=200） | 同上 B 臂 |
+| 现状 A 臂（PowerShell 5.1 包装） | — | — | **已实测 p50 = 152.5 ms**（N=200）**注意：绝大部分是 PS 5.1 启动，见 §12.3.2，不得作为卖点** | 同上 A 臂 |
 | 后端冷启动（进程 exec → `hello` 就绪） | ≤ 15 ms | 40 ms | 锁定（Rust 静态二进制，无运行时；不含 `wsl.exe`） | `probes/perf_probe` 内部计时 |
 | 首次 exec 额外开销（bwrap 建立命名空间） | ≤ 20 ms | 50 ms | 锁定（bwrap = fork+exec+unshare，无 IO） | 同上 |
-| **单次 exec 稳态额外开销**（后端已就绪、session 已 attach，不含 bwrap 冷启） | P50 ≤ 8 ms | P95 ≤ 20 ms | 待 M0 校准 | op 收到 → 结果帧写出 |
-| `fs.read` 有效吞吐（单连接） | ≥ 200 MB/s | — | 待 M0 校准 | 100 MiB 文件，8 MiB 分片，计时 |
-| `fs.write` 有效吞吐（stream 模式） | ≥ 150 MB/s | — | 待 M0 校准 | 同上 |
+| **单次 exec 稳态额外开销（D 臂）**：后端已就绪、session 已 attach、不含 bwrap 冷启 | **P50 ≤ 8 ms** | **P95 ≤ 20 ms** | **未实测 —— 这是 M1 的第一条任务，也是本项目架构是否成立的判据**（见 `06` M1 的 T0） | op 收到 → 结果帧写出 |
+| `fs.read` 有效吞吐（单连接） | ≥ 200 MB/s | — | 未实测（L5 待跑） | 100 MiB 文件，8 MiB 分片，计时 |
+| `fs.write` 有效吞吐（stream 模式） | ≥ 150 MB/s | — | 未实测（L5 待跑） | 同上 |
 | `route.resolve` P99 | ≤ 200 µs | 1 ms | 锁定（纯函数 + 一次 stat） | 基准测试 |
-| 空闲内存占用（后端，无 exec） | ≤ 12 MiB RSS | 24 MiB | 待 M0 校准 | `/proc/self/status` VmRSS |
-| 满并发（4 exec）内存增量 | ≤ 40 MiB | 80 MiB | 待 M0 校准 | 同上 |
+| 空闲内存占用（后端，无 exec） | ≤ 12 MiB RSS | 24 MiB | 未实测 | `/proc/self/status` VmRSS |
+| 满并发（4 exec）内存增量 | ≤ 40 MiB | 80 MiB | 未实测 | 同上 |
 
-**若 M0 实测 `wsl.exe` 往返 P95 > 400 ms** → 按 D11 回报用户重新拍板（不自动开启 bridge），并在 M0 报告里给出"加 bridge 后"的预算重估，供用户判断。
+**已实测部分的关键归因（写进本表是为了不让后来者重新推导）**：C 臂在"递归枚举 2010 文件 / 读 git index / 数 commit"三件量级完全不同的事上，p50 都是 75–78 ms 且几乎不动。**这证明测到的是固定成本，任务本身占比可忽略。** 所以：
+
+- 短命令进 distro **一定亏**（付 75 ms 换不到任何收益）→ 默认留宿主（§5.6）；
+- IO 密集任务进 distro **明显赚**（tar 打包 C/B=0.43，全仓 grep C/B=0.59）；
+- **单次 exec 稳态开销（D 臂）如果可以压到个位数毫秒，上述"短命令死刑"就被改判**——这正是 M1 要首先验证的东西。
+
+**若 D 臂实测 p50 ≥ C 臂的 50%（即常驻没带来实质改善）** → 常驻架构的价值不成立，M1 停，按 `06` 的 T0 退出条件处置。此时本项目退化为「fs 路由 + 协议 + fail-closed 沙箱」，exec 只保留给 IO 密集任务。
 
 ### 6.2 单次 exec 的额外开销来自哪里（后端自己可测的四段）
 
@@ -1711,3 +1830,28 @@ README 的支持矩阵照抄这张表，**不许写"支持主流发行版"**。
 | R2 | **容器化替代不可接受**作为 bwrap 证据 | 容器内的 binfmt 注册形态、AppArmor profile、`/init` 存在性、nested userns 全与 WSL 不同。尤其 **A5（`.exe` 不可执行）在容器里测出的结果与 WSL 无对应关系**，测了等于没测 |
 | R3 | **无 rust 工具链** → M1 第一步是装工具链，且必须钉版本（`rust-toolchain.toml` 写 `1.83.0`） | `06` M1 任务 T1 |
 | R4 | **`newuidmap` 缺失 + Ubuntu 24.04 的 AppArmor userns 限制** → F2 必须在 M1 第一天实测，不通过就要立刻回到用户面前重议 | §4.7 F2 的两条障碍表 |
+| **R5** | **`/tmp` 是 tmpfs，且 WSL 会在两次 `wsl.exe` 调用之间终止发行版** → 上一轮在 `/tmp` 建好的夹具（2010 文件），下一轮调用就没了 | **后端严禁把任何跨会话状态放 `/tmp` / `/run` / `/var/tmp`**。spill 文件、policy 缓存、session 记录、夹具一律落 `/home/<user>/.local/state/wslbridge/`（ext4）。见下方 §12.3.1 |
+| **R6** | **本机无 `pwsh` 7，A 臂只能用 Windows PowerShell 5.1（启动约 170 ms）** → M0 的 A 列 152.5 ms 里绝大部分是 PowerShell 5.1 的启动，**不是"Windows 慢"** | **"比现状快 2.2–3.5 倍"永久不得作为卖点**（D33 已把"提速"摘除）。见下方 §12.3.2 |
+
+#### 12.3.1 R5 的工程后果（不只是"别放 /tmp"）
+
+WSL 在两轮调用之间终止发行版，意味着三件事必须一起处理，缺一不可：
+
+| # | 后果 | 处理 |
+|---|---|---|
+| 1 | 跨会话状态必须落 ext4 | 统一状态目录 `$XDG_STATE_HOME/wslbridge/`（默认 `~/.local/state/wslbridge/`）。**`/tmp`、`/run`、`/var/tmp` 一律禁用**，代码里 grep 到这三个前缀出现在状态路径上即 FAIL（门禁 W07） |
+| 2 | **"常驻后端"与"发行版存活"是耦合的**：后端进程活着，发行版就不会被终止；后端一退，发行版可能退，下一次又要付冷启动 | 这既是常驻的收益来源，也是必须显式管理的成本（耗电、内存驻留）。MVP 取"连接即会话域"（§1.2）已是最保守选择：**只在 Harness 活着时占用发行版**。不要为了"保活"去做 systemd 常驻——那会变成永久占用用户内存 |
+| 3 | 夹具与测试数据的天真写法必踩 | `crates/testsupport` 的临时目录**必须用 `tempfile::Builder::new().tempdir_in(ext4 状态目录)`**，不许用默认 `tempdir()`（默认落 `/tmp`）。QA 的 L4 夹具消失就是这条 |
+
+#### 12.3.2 R6 的对外口径（写死，防止适配器作者拿去宣传）
+
+M0 的 A 列 152.5 ms 是**本机 PowerShell 5.1 的启动成本**，不是 Windows 执行本身慢。换一台装了 pwsh 7 的机器，A 列会显著下降，`C/A` 的倍数立刻缩水。所以：
+
+| 允许说 | 禁止说 |
+|---|---|
+| 「跨边界的固定成本约 75 ms 量级（本机实测，待其它环境复核）」 | 「比现状快 2.2–3.5 倍」 |
+| 「IO 密集任务在 ext4 侧更快（tar 打包 C/B = 0.43）」 | 「全面提速」「补齐了 Windows 的性能短板」 |
+| 「短命令不适合进 Linux，所以默认留宿主」 | 「装了就能变快」 |
+| 「本项目的价值是**隔离**与**路径分流正确性**」 | 任何以 A 列为基线的倍数 |
+
+**`analyze.py` 已判 NO_SPEEDUP，D33 已把"提速"从对外表述永久摘除。** 本节是它的工程落实：不是"少说"，是**把可以说的和不可以说的都列出来**，否则下一个人会重新发明一遍卖点。
