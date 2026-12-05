@@ -11,6 +11,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# 仓库根：本脚本在 scripts/setup/ 下，向上两级。
+# （早期版本没有这个变量——因为那时全是写死路径；后来把复杂命令挪进 .sh 脚本才需要它，
+#  结果第一次真机运行就报 "Join-Path: Path 参数为空"。属于自己漏的，不是环境问题。）
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+if (-not (Test-Path (Join-Path $repo 'DECISIONS.md'))) {
+    throw "仓库根定位失败：$repo 下没有 DECISIONS.md。请确认脚本仍在 scripts/setup/ 目录内。"
+}
+
 function Step($n, $msg) { Write-Host "`n[$n] $msg" -ForegroundColor Cyan }
 
 function Run-InDistro {
