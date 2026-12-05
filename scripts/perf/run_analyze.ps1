@@ -1,4 +1,4 @@
-# run_analyze.ps1 — 跑权威判读，并处理中文输出乱码
+﻿# run_analyze.ps1 — 跑权威判读，并处理中文输出乱码
 # 用法:
 #   powershell -ExecutionPolicy Bypass -File .\scripts\perf\run_analyze.ps1
 #   powershell -ExecutionPolicy Bypass -File .\scripts\perf\run_analyze.ps1 -Dir .\evidence\M0

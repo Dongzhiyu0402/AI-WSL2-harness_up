@@ -1,4 +1,4 @@
-# run_m0.ps1 — M0 性能基线（产物与 analyze.py 契约对齐版）
+﻿# run_m0.ps1 — M0 性能基线（产物与 analyze.py 契约对齐版）
 # 用法:
 #   powershell -ExecutionPolicy Bypass -File .\scripts\perf\run_m0.ps1 -N 200
 #

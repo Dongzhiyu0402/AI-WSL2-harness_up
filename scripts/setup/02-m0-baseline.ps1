@@ -1,4 +1,4 @@
-# 02-m0-baseline.ps1 — M0 性能基线（三路径对照）
+﻿# 02-m0-baseline.ps1 — M0 性能基线（三路径对照）
 # 用法: powershell -ExecutionPolicy Bypass -File scripts/setup/02-m0-baseline.ps1 [-N 200]
 #
 # 为什么要有这一步：

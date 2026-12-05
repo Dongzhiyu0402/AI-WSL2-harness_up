@@ -1,4 +1,4 @@
-# 00-probe.ps1 — 环境探测，产出 M0 证据
+﻿# 00-probe.ps1 — 环境探测，产出 M0 证据
 # 用法: powershell -ExecutionPolicy Bypass -File scripts/setup/00-probe.ps1
 # 只读，不装不改。产出 evidence/env.json + 控制台摘要。
 

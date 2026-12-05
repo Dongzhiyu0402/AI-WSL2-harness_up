@@ -1,4 +1,4 @@
-# 01-bootstrap.ps1 — 准备发行版（装 bwrap/uidmap/rust 工具链）
+﻿# 01-bootstrap.ps1 — 准备发行版（装 bwrap/uidmap/rust 工具链）
 # 用法: powershell -ExecutionPolicy Bypass -File scripts/setup/01-bootstrap.ps1
 # 只装不删；每步失败都会停下来报告，不静默继续。
 # 版本锁定：Rust 固定 1.83.0（M1 冻结前不跟最新；M1 结束时改由 rust-toolchain.toml 固定）
