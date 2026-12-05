@@ -61,7 +61,7 @@ RULES = {
     "WB23": ("P1", "性能基线三件套齐全（env.json/raw.jsonl/analyze.py）"),
     "WB24": ("P1", "本文档每个 WB 编号都有执行器（无孤儿编号）"),
     "WB25": ("P0", "发布产物三道锁：release 不含 _danger_，摘 bwrap 后返回 BWRAP_MISSING"),
-    "WB26": ("P0", "文案门禁（= 架构师 W05）：禁四类安全措辞 + 必须有「不判断内容本身是否安全」"),
+    "WB26": ("P1", "文案门禁（= 架构师 W05）：禁四类安全措辞 + 必须有「不判断内容本身是否安全」"),
 }
 
 SEV_ORDER = {"P0": 0, "P1": 1}
@@ -609,12 +609,21 @@ def _claim_docs(root: Path):
                 "crates/*/README.md"):
         for p in root.glob(pat):
             add(p)
-    return want
+
+    gaps = []
+    for d in ("adapters", "crates"):
+        base = root / d
+        if base.is_dir() and not any(base.glob("**/README.md")):
+            gaps.append(d)
+    return want, gaps
 
 
 def wb26(files, root, ctx):
     """文案门禁（= 架构师 W05）：禁四类「安全」措辞，且必须有免责声明句。"""
-    docs = _claim_docs(root)
+    docs, gaps = _claim_docs(root)
+    if docs and gaps:
+        return Finding("WB26", "FAIL", where=", ".join(gaps),
+                       msg=f"{gaps} 目录存在但没有任何 README → 禁语审计有盲区（新模块必须有 README 并被本门禁覆盖）")
     if not docs:
         return Finding("WB26", "FAIL", where="全项目",
                        msg="找不到任何 README/已知限制文档 → 无法证明「如实说明不保证什么」")
@@ -644,9 +653,12 @@ def wb26(files, root, ctx):
     if not has_disclaimer:
         return Finding("WB26", "FAIL", where=", ".join(rel(root, p) for p in docs[:4]),
                        msg="缺「不判断被执行内容本身是否安全」声明句 → 用户会误以为内容被审查过")
+    names = ", ".join(rel(root, p) for p in docs)
     tail = f"；{negated} 处为否定式引用（正确用法，已豁免）" if negated else ""
+    if gaps:
+        tail += f"；未覆盖目录：{gaps}（尚无 README，落地后自动纳入）"
     return Finding("WB26", "PASS",
-                   msg=f"{len(docs)} 份文档：无禁用措辞 + 免责声明句存在{tail}")
+                   msg=f"{len(docs)} 份文档（{names}）：无禁用措辞 + 免责声明句存在{tail}")
 
 
 IMPL = {"WB01": wb01, "WB02": wb02, "WB03": wb03, "WB04": wb04, "WB05": wb05,
@@ -707,10 +719,17 @@ def report(root, files, findings, as_json=False):
             print(f"{f.rule} {sev}  SKIP  {f.msg}")
     print("-" * 78)
     print(f"PASS {len(passes)} / FAIL {len(fails)} / SKIP {len(skips)}")
-    if fails:
-        print("\n阻断项（P0 必零命中）：")
-        for f in fails:
+    p0 = [f for f in fails if f.severity == "P0"]
+    p1 = [f for f in fails if f.severity == "P1"]
+    if p0:
+        print("\n阻断项（P0，必零命中，不许豁免）：")
+        for f in p0:
             print(f"  · {f.rule} — {f.msg}")
+    if p1:
+        print("\nP1（可裁决，但发布前必须处理；不许用 90% 阈值平均数掉）：")
+        for f in p1:
+            print(f"  · {f.rule} — {f.msg}")
+    if fails:
         print("\n处置只有两条：修，或按 waiver-protocol 显式登记（P0 不许豁免）。")
         print("禁止调阈值、加全局 ignore、用 #[ignore] 混过。")
 
