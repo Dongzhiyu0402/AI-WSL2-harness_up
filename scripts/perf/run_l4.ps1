@@ -82,12 +82,18 @@ if (-not (Test-Path (Join-Path $winRepo '.git'))) {
     & git -C $winRepo -c user.name=l4 -c user.email=l4@local commit -q -m "l4 fixture" 2>&1 | Out-Null
 }
 
+# 注意：**不能用 /tmp**。WSL 会在两次 wsl.exe 调用之间终止发行版，
+# 而 systemd 下 /tmp 是 tmpfs → 夹具在下一次调用里就消失了。
+# 实测：第一次调用建好 2010 个文件，第二次调用 `cd /tmp/l4repo` 直接 No such file。
+# 家目录在 ext4 上，跨调用持久。
 $setupTemplate = @'
 set -e
-rm -rf /tmp/l4repo
-git clone -q '__WINREPO__' /tmp/l4repo
-echo "linux_files=$(find /tmp/l4repo -type f -not -path '*/.git/*' | wc -l)"
-echo "linux_head=$(cd /tmp/l4repo && git rev-parse --short HEAD)"
+L4="$HOME/l4repo"
+rm -rf "$L4"
+git clone -q '__WINREPO__' "$L4"
+echo "linux_files=$(find "$L4" -type f -not -path '*/.git/*' | wc -l)"
+echo "linux_head=$(cd "$L4" && git rev-parse --short HEAD)"
+echo "linux_path=$L4"
 echo "linux_ready=1"
 '@
 $setup = $setupTemplate.Replace('__WINREPO__', $winRepoUnix)
@@ -99,7 +105,7 @@ $envObj = [ordered]@{
     run_id = "l4-$ts"; ts_utc = (Get-Date).ToUniversalTime().ToString('o')
     window = "L4 真实工作负载对照（探索性）"
     wsl = @{ distro = $Distro }
-    fixtures = @{ win = $winRepo; linux = '/tmp/l4repo'; lite_files = $liteCount; big_files = $bigCount; strong = [bool]$Strong }
+    fixtures = @{ win = $winRepo; linux = '~/l4repo'; lite_files = $liteCount; big_files = $bigCount; strong = [bool]$Strong }
     n_per_cell = $N; warmup = $Warm
     defender = "未做排除，保持默认（真实用户环境）"
     search_indexer = "未关闭（真实用户环境）"
@@ -111,21 +117,38 @@ $envObj = [ordered]@{
 Write-Host ""
 Write-Host "[2/3] 等价性预检（两边必须做同一件事）..." -ForegroundColor Cyan
 
-$winHitsRaw = & $cmdExe /c "findstr /s /m /c:MARKER_7f3a *.txt 2>nul | find /c /v `"`"" 2>$null
-$linHitsRaw = & $wslExe -d $Distro -- bash -lc "cd /tmp/l4repo && grep -rl --binary-files=without-match MARKER_7f3a --include='*.txt' . 2>/dev/null | wc -l" 2>$null
-$winHits = ("$winHitsRaw" -replace '\s',''); $linHits = ("$linHitsRaw" -replace '\s','')
+# 原生命令的 stderr 在 $ErrorActionPreference='Stop' 下会变成异常，这里临时放宽并合并输出
+function Invoke-WslText([string]$bashScript) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $wslExe -d $Distro -- bash -lc $bashScript 2>&1
+        return (($out | Out-String).Trim())
+    } finally { $ErrorActionPreference = $prev }
+}
+
+$prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+$winHitsRaw = (& $cmdExe /c 'findstr /s /m /c:MARKER_7f3a *.txt 2>nul | find /c /v ""' 2>&1 | Out-String)
+$ErrorActionPreference = $prev
+$linHitsRaw = Invoke-WslText 'cd "$HOME/l4repo" && grep -rl --binary-files=without-match MARKER_7f3a --include="*.txt" . 2>/dev/null | wc -l'
+
+$winHits = ($winHitsRaw -replace '\s', ''); $linHits = ($linHitsRaw -replace '\s', '')
 Write-Host ("      grep 命中数：win={0} linux={1}" -f $winHits, $linHits)
-$grepOk = ($winHits -ne '' -and $winHits -eq $linHits)
-if (-not $grepOk) { Write-Host "      [WARN] 两边命中数不同 → grep 不参与判定（比的是两件不同的事）" -ForegroundColor Yellow }
+$grepOk = ($winHits -match '^\d+$' -and $winHits -eq $linHits)
+if (-not $grepOk) {
+    Write-Host "      [WARN] 两边命中数不同或读不到 → grep 不参与判定（比的是两件不同的事）" -ForegroundColor Yellow
+    Write-Host ("             win 原文：{0}" -f $winHitsRaw.Trim()) -ForegroundColor DarkGray
+    Write-Host ("             linux 原文：{0}" -f $linHitsRaw) -ForegroundColor DarkGray
+}
 
 $cases = @(
-    @{ Name='list';   Desc='递归枚举小文件';      WinInner='dir /s /b /a-d *.txt';           Lin="cd /tmp/l4repo && find . -type f -name '*.txt' | wc -l" }
-    @{ Name='gitst';  Desc='git status（干净树）'; WinInner='git status --porcelain';        Lin='cd /tmp/l4repo && git status --porcelain | wc -l' }
-    @{ Name='gitlog'; Desc='git rev-list --count'; WinInner='git rev-list --count HEAD';     Lin='cd /tmp/l4repo && git rev-list --count HEAD' }
-    @{ Name='tar';    Desc='打包整个目录';        WinInner='tar.exe -cf out.tar .';           Lin='cd /tmp/l4repo && tar -cf /tmp/l4out.tar .' }
+    @{ Name='list';   Desc='递归枚举小文件';      WinInner='dir /s /b /a-d *.txt';           Lin='cd "$HOME/l4repo" && find . -type f -name "*.txt" | wc -l' }
+    @{ Name='gitst';  Desc='git status（干净树）'; WinInner='git status --porcelain';        Lin='cd "$HOME/l4repo" && git status --porcelain | wc -l' }
+    @{ Name='gitlog'; Desc='git rev-list --count'; WinInner='git rev-list --count HEAD';     Lin='cd "$HOME/l4repo" && git rev-list --count HEAD' }
+    @{ Name='tar';    Desc='打包整个目录';        WinInner='tar.exe -cf out.tar .';           Lin='cd "$HOME/l4repo" && tar -cf "$HOME/l4out.tar" .' }
 )
 if ($grepOk) {
-    $cases += @{ Name='grep'; Desc='全仓递归搜索'; WinInner='findstr /s /m /c:MARKER_7f3a *.txt'; Lin="cd /tmp/l4repo && grep -rl --binary-files=without-match MARKER_7f3a --include='*.txt' ." }
+    $cases += @{ Name='grep'; Desc='全仓递归搜索'; WinInner='findstr /s /m /c:MARKER_7f3a *.txt'; Lin='cd "$HOME/l4repo" && grep -rl --binary-files=without-match MARKER_7f3a --include="*.txt" .' }
 }
 
 function Percentile($arr, $p) {
@@ -248,7 +271,7 @@ Write-Host "  夹具：$fixDir（已 gitignore，可整目录删除）"
 $summary = [ordered]@{
     generated_at = (Get-Date).ToString('o'); distro = $Distro
     n_per_cell = $N; warmup = $Warm; strong = [bool]$Strong
-    fixtures = @{ win = $winRepo; linux = '/tmp/l4repo'; lite = $liteCount; big = $bigCount }
+    fixtures = @{ win = $winRepo; linux = '~/l4repo'; lite = $liteCount; big = $bigCount }
     grep_equivalence = @{ win_hits = $winHits; linux_hits = $linHits; passed = $grepOk }
     results = $result; verdict = $verdict
     excluded_nonzero_exit = $true
