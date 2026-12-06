@@ -1,0 +1,16 @@
+[package]
+name = "execops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "真正 spawn 的地方：bwrap 解析、spawn/超时/进程组回收、输出收集、A10 执行（R-3 的下游）"
+
+[dependencies]
+proto.workspace = true
+sandbox.workspace = true
+# libc 只用于三件事：kill 进程组、getrlimit(RLIMIT_STACK)、信号名常量。
+libc.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

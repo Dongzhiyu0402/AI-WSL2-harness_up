@@ -225,6 +225,12 @@ fn push_ro_bind(out: &mut Vec<String>, src: &str, dst: &str) {
 }
 
 fn push_rw_bind(out: &mut Vec<String>, path: &str) {
+    // 绝不能 `--bind / /`：那等于把整个宿主根目录可写地交给沙箱，与
+    // `--ro-bind / /` 同级危险（后者已由 D40 禁止）。cwd 归一成 `/` 时
+    // 只 `--chdir /`，不加可写 bind —— 沙箱里本来就没有 `/` 可写。
+    if path.is_empty() || path == "/" {
+        return;
+    }
     out.push("--bind".to_string());
     out.push(path.to_string());
     out.push(path.to_string());

@@ -56,6 +56,9 @@
 | D41 | 沙箱必开 `--tmpfs /usr/lib/wsl` | `--ro-bind /usr /usr` 之后 WSL 专有库（`libcuda` / `libd3d` / `libdxcore`）仍可见；用 tmpfs 掩掉可减少沙箱内的 Windows 面，且不影响原生工具链。**该条不在原规格内，由后端提出、我临时批准**，已要求写进 04 §4.1，避免只存在于代码里 | 后端提出；我批准，待架构师入规格 |
 | D42 | 已知限制 K14：`/etc` 三例外 T0 未实现 | `resolv.conf` / `hosts` / `ld.so.preload` 未处理。WSL 下 `/etc/resolv.conf` 常是指向 `/mnt/wslg/resolv.conf` 的符号链接，`/mnt` 不挂 → 悬空 → `getaddrinfo` 全失败。`exec(["true"])` 不受影响（T0 测量干净），但**任何联网安装类任务（`npm i` / `cargo fetch` / `apt`）都会失败**。→ 定为 **M1-T1 准入条件**，非可选项；README 已知限制必须列 | 后端发现；我裁定范围并留痕 |
 
+| D43 | cwd=`/` 时**不许**把宿主根 rw-bind | 原规格只禁了「cwd 缺省」，没禁「cwd 归一成 `/`」——而 `--bind / /` 与 D40 同级危险（可写整机）。落地：`sandbox::push_rw_bind` 对 `/` 与空串一律拒绝，只发 `--chdir /`；单测 `never_binds_the_host_root_rw`。已要求写进 04 §4.1 | 后端补的规格漏洞；我批准 |
+| D44 | 契约字符串 `WSBRIDGE_BWRAP` 不改名（K15） | 它看起来像少了 L（项目名 `wslbridge`），但已被三处冻结：D28、04 §4.7、07 的 S06（按此名注入假 bwrap）。**为"看起来更顺"改契约字符串会让测试注入失效，属契约破坏** → 保留原名，代码里加注释说明「拼写无 L 不是笔误」，不一致记入 K15 | 我裁；否决后端提出的改名 |
+
 ## 待决策（等用户拍板，每条带推荐项）
 
 | 编号 | 问题 | 选项 | 推荐 | 不定的后果 |

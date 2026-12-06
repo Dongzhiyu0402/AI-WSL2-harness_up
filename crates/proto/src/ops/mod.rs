@@ -9,19 +9,14 @@ pub mod hello;
 ///
 /// T0 只实现 `hello`/`exec`，还没有 `session.open`，所以默认取 `isolated`
 /// 并在 `hello.sandbox` 里如实回报。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetMode {
     /// 默认：`--unshare-net`
+    #[default]
     Isolated,
     /// 显式放开：`--share-net`（安装依赖时才需要）
     Shared,
-}
-
-impl Default for NetMode {
-    fn default() -> Self {
-        NetMode::Isolated
-    }
 }
 
 impl NetMode {

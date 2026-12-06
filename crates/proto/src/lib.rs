@@ -3,11 +3,17 @@
 //! 硬约束 R-1：本 crate 不依赖任何内部 crate，也不做任何 IO。
 //! 需要读 `RLIMIT_STACK`、`realpath`、`spawn` 的东西一律不进这里。
 
+// `ErrorData` 是协议形状（8 个可选 detail 字段，约 270 字节）。装箱只是把同样的字节
+// 挪到堆上再解一次引用，而这条错误在成功路径上根本不构造 —— 明确 allow，见 execops/lib.rs。
+#![allow(clippy::result_large_err)]
+
 pub mod envelope;
+pub mod error_data;
 pub mod errors;
 pub mod limits;
 pub mod method;
 pub mod ops;
+pub mod reason;
 
 pub use errors::{ErrorCode, ErrorData, ErrorDetail, Reason};
 pub use limits::{
@@ -25,3 +31,10 @@ pub use ops::hello::{
 pub use envelope::json_depth;
 pub use method::{method_not_found, Method};
 pub use ops::NetMode;
+
+// 断言放在独立文件里只是为了满足 G03（单文件 ≤300 行）。
+// 声明在 crate 根而不是各模块内，是为了让"测试在哪"只有一个答案。
+#[cfg(test)]
+mod tests_envelope;
+#[cfg(test)]
+mod tests_errors;
