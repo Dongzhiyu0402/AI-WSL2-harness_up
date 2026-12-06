@@ -71,16 +71,26 @@ fn directory_is_not_a_valid_bwrap() {
 
 #[test]
 fn non_executable_file_is_reported_as_not_executable() {
-    // 找一个存在但不可执行的文件：/etc/hostname 在 Ubuntu 上通常是 0644
-    let p = Path::new("/etc/hostname");
-    if !p.exists() {
-        return; // 环境没有这个文件就跳过（不是 #[ignore]，是不做无效断言）
-    }
-    let meta = std::fs::metadata(p).expect("metadata");
-    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
-    if mode & 0o111 != 0 {
-        return; // 该文件恰好可执行，这条用例不成立
-    }
-    let err = resolve_bwrap(Some(p)).expect_err("不可执行的文件必须被拒");
+    use std::os::unix::fs::PermissionsExt;
+
+    // **自己造文件，不用宿主现成的**：原来依赖 /etc/hostname 恰好是 0644，
+    // 那等于把断言建在环境上 —— 换台机器（或某发行版把它设成 0755）这条就静默不测了。
+    // 现在 mode 由我们决定，且"不可执行"这个前提本身也被断言掉。
+    let root = crate::statepath::state_root().expect("状态目录（测试用它当临时区，不碰 /tmp）");
+    let dir = root.join(format!("test-noexec-{}", std::process::id()));
+    crate::statepath::ensure_dir(&dir).expect("建测试目录");
+    let file = dir.join("bwrap");
+    std::fs::write(&file, b"#!/bin/sh\nexit 1\n").expect("写测试文件");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    let mode = std::fs::metadata(&file).expect("metadata").permissions().mode();
+    assert_eq!(mode & 0o111, 0, "测试前提：我们建的文件必须不可执行");
+
+    let err = resolve_bwrap(Some(file.as_path())).expect_err("不可执行的文件必须被拒");
+    assert_eq!(err.err, "BWRAP_MISSING");
     assert_eq!(err.reason, Some(Reason::NotExecutable));
+
+    // 清理：一个测试在用户的状态目录里留垃圾，下次他会先来查这个
+    std::fs::remove_file(&file).expect("删测试文件");
+    std::fs::remove_dir(&dir).expect("删测试目录");
 }

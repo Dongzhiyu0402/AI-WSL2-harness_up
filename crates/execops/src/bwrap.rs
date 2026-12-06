@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 
 use proto::{ErrorCode, ErrorData, Reason};
 
+use crate::ErrorResult;
+
 /// PATH 里查找的文件名。
 pub const BWRAP_NAME: &str = "bwrap";
 
@@ -29,10 +31,11 @@ pub const PRIVATE_BWRAP_PATH: &str = "/usr/lib/wslbridge/bwrap";
 
 /// 配置项的环境变量名（第 1 级）。
 ///
-/// 注意：D28 原文写作 `WSBRIDGE_BWRAP`（少一个 L）。这里取 `WSLBRIDGE_BWRAP`，
-/// 因为项目名是 wslbridge；**已作为契约偏差上报**，若架构师确认要保留旧拼写，
-/// 只需在这里加一个别名，不要在别处再硬编码一次。
-pub const CONFIG_ENV: &str = "WSLBRIDGE_BWRAP";
+/// 拼写里**没有 L**。这不是笔误 —— D28 原文、`04` §4.7 与 `07` 的 S06 都已冻结此名
+/// （QA 的用例按这个名字注入假 bwrap）。改名会让那条测试注入失效，
+/// 且属于"为了好看的契约破坏"。项目名 `wslbridge` 与变量名 `WSBRIDGE_BWRAP`
+/// 的不一致记在 K15 里，不动代码。
+pub const CONFIG_ENV: &str = "WSBRIDGE_BWRAP";
 
 /// 已验证的最低版本。
 ///
@@ -86,7 +89,7 @@ impl PinnedBwrap {
 /// 三级解析（不 spawn、不校验版本——版本校验要 spawn，见 [`verify_version`]）。
 ///
 /// `config_path` 来自 CLI `--bwrap`，优先于环境变量；两者都没有才进第 2 级。
-pub fn resolve_bwrap(config_path: Option<&Path>) -> Result<ResolvedBwrap, ErrorData> {
+pub fn resolve_bwrap(config_path: Option<&Path>) -> ErrorResult<ResolvedBwrap> {
     // ---- 第 1 级：配置项 ----
     if let Some(p) = config_path {
         return pinned_from(p, ResolvedBy::Config);
@@ -116,39 +119,63 @@ pub fn resolve_bwrap(config_path: Option<&Path>) -> Result<ResolvedBwrap, ErrorD
         }
     }
 
-    Err(ErrorData::new(ErrorCode::BwrapMissing)
-        .reason(Reason::NotFound)
-        .message(format!(
+    Err(missing(
+        Reason::NotFound,
+        format!(
             "bwrap not found in config (`{CONFIG_ENV}` / --bwrap), `{PRIVATE_BWRAP_PATH}`, or PATH"
-        ))
-        .hint("apt install bubblewrap；或显式指定 --bwrap <path>"))
+        ),
+        Some("apt install bubblewrap；或显式指定 --bwrap <path>"),
+    ))
+}
+
+/// 构造 `BWRAP_MISSING` 错误（`Box` 见 [`crate::ErrorResult`] 的说明）。
+fn missing(reason: Reason, message: String, hint: Option<&str>) -> Box<ErrorData> {
+    let mut e = ErrorData::new(ErrorCode::BwrapMissing)
+        .reason(reason)
+        .message(message);
+    if let Some(h) = hint {
+        e = e.hint(h);
+    }
+    Box::new(e)
 }
 
 /// 校验候选路径：realpath 钉死 + 必须是普通文件 + 必须可执行。
-fn pinned_from(candidate: &Path, resolved_by: ResolvedBy) -> Result<ResolvedBwrap, ErrorData> {
+fn pinned_from(candidate: &Path, resolved_by: ResolvedBy) -> ErrorResult<ResolvedBwrap> {
     let real = std::fs::canonicalize(candidate).map_err(|_| {
-        ErrorData::new(ErrorCode::BwrapMissing)
-            .reason(Reason::NotFound)
-            .message(format!("bwrap path does not resolve: {}", candidate.display()))
+        missing(
+            Reason::NotFound,
+            format!("bwrap path does not resolve: {}", candidate.display()),
+            None,
+        )
     })?;
 
     let meta = std::fs::metadata(&real).map_err(|_| {
-        ErrorData::new(ErrorCode::BwrapMissing)
-            .reason(Reason::NotFound)
-            .message(format!("bwrap path is not readable: {}", real.display()))
+        missing(
+            Reason::NotFound,
+            format!("bwrap path is not readable: {}", real.display()),
+            None,
+        )
     })?;
 
     if !meta.is_file() {
-        return Err(ErrorData::new(ErrorCode::BwrapMissing)
-            .reason(Reason::NotExecutable)
-            .message(format!("bwrap path is not a regular file: {}", real.display())));
+        return Err(missing(
+            Reason::NotExecutable,
+            format!("bwrap path is not a regular file: {}", real.display()),
+            None,
+        ));
     }
 
     let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
     if mode & 0o111 == 0 {
-        return Err(ErrorData::new(ErrorCode::BwrapMissing)
-            .reason(Reason::NotExecutable)
-            .message(format!("bwrap is not executable (mode {:o}): {}", mode & 0o777, real.display())));
+        return Err(missing(
+            Reason::NotExecutable,
+            format!(
+                "bwrap is not executable (mode {:o}): {}",
+                mode & 0o777,
+                real.display()
+            ),
+            None,
+        ));
     }
 
     Ok(ResolvedBwrap {
@@ -163,7 +190,7 @@ fn pinned_from(candidate: &Path, resolved_by: ResolvedBy) -> Result<ResolvedBwra
 ///
 /// 这一步**必须 spawn**，所以它在 `execops` 而不是 `sandbox`——`sandbox` 一旦能 spawn，
 /// "它只造 argv"这条约束就只能靠人记得了。
-pub fn verify_version(resolved: &ResolvedBwrap) -> Result<PinnedBwrap, ErrorData> {
+pub fn verify_version(resolved: &ResolvedBwrap) -> ErrorResult<PinnedBwrap> {
     let argv = vec![
         resolved.path.to_string_lossy().into_owned(),
         "--version".to_string(),
@@ -177,41 +204,51 @@ pub fn verify_version(resolved: &ResolvedBwrap) -> Result<PinnedBwrap, ErrorData
         proto::MAX_INLINE_BYTES,
     )
     .map_err(|e| {
-        ErrorData::new(ErrorCode::BwrapMissing)
-            .reason(Reason::VersionCheckFailed)
-            .message(format!("spawning `bwrap --version` failed: {e}"))
+        missing(
+            Reason::VersionCheckFailed,
+            format!("spawning `bwrap --version` failed: {e}"),
+            None,
+        )
     })?;
 
     if outcome.timed_out {
-        return Err(ErrorData::new(ErrorCode::BwrapMissing)
-            .reason(Reason::VersionCheckFailed)
-            .message("`bwrap --version` timed out after 5s"));
+        return Err(missing(
+            Reason::VersionCheckFailed,
+            "`bwrap --version` timed out after 5s".to_string(),
+            None,
+        ));
     }
 
     if outcome.exit_code != Some(0) {
-        return Err(ErrorData::new(ErrorCode::BwrapMissing)
-            .reason(Reason::VersionCheckFailed)
-            .message(format!(
+        return Err(missing(
+            Reason::VersionCheckFailed,
+            format!(
                 "`bwrap --version` exited {:?} (a fake or broken bwrap reports this way, not as userns failure)",
                 outcome.exit_code
-            )));
+            ),
+            None,
+        ));
     }
 
     let text = String::from_utf8_lossy(&outcome.stdout);
     let parsed = parse_version(&text).ok_or_else(|| {
-        ErrorData::new(ErrorCode::BwrapMissing)
-            .reason(Reason::VersionCheckFailed)
-            .message(format!("cannot parse bwrap version from {:?}", text.trim()))
+        missing(
+            Reason::VersionCheckFailed,
+            format!("cannot parse bwrap version from {:?}", text.trim()),
+            None,
+        )
     })?;
 
     if parsed < MIN_BWRAP_VERSION {
-        return Err(ErrorData::new(ErrorCode::BwrapMissing)
-            .reason(Reason::VersionTooOld)
-            .message(format!(
+        return Err(missing(
+            Reason::VersionTooOld,
+            format!(
                 "bwrap {} is older than the verified minimum {}",
                 fmt_version(parsed),
                 fmt_version(MIN_BWRAP_VERSION)
-            )));
+            ),
+            None,
+        ));
     }
 
     Ok(PinnedBwrap {

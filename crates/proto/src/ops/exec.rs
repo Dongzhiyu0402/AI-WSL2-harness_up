@@ -46,6 +46,20 @@ pub struct ExecParams {
     pub exec_class: Option<String>,
 }
 
+/// 捕获字节的表示方式。
+///
+/// **做成枚举而不是 `String`，是为了让 `"lossy"` 在编译期就不可能出现**：
+/// 04 §2.3 要求"绝不静默替换非法字节"，而 `from_utf8_lossy` 正是静默替换。
+/// 用 `String` 时总有下一个人会为了"少一次 base64"塞进 `"lossy"`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PayloadEncoding {
+    /// 合法 UTF-8，`stdout`/`stderr` 里是原字符串。
+    Utf8,
+    /// 非 UTF-8，`stdout`/`stderr` 里是**原始字节的 base64**。
+    Base64,
+}
+
 /// 执行结果。
 ///
 /// **命令失败不是 error**：非 0 退出码是正常结果（D16 / 04 §2.7 纪律 4）。
@@ -57,15 +71,28 @@ pub struct ExecResult {
     pub stdout: String,
     pub stderr: String,
 
+    /// `utf8` | `base64`（见 [`PayloadEncoding`]）。两条流各自独立判定。
+    pub stdout_encoding: PayloadEncoding,
+    pub stderr_encoding: PayloadEncoding,
+
     /// 真实总字节数。截断或走 spill 也要给（04 §2.7.1），
     /// 否则调用方无法判断「我看到的 1 MiB 是全部还是前 1 MiB」。
     pub stdout_len: u64,
     pub stderr_len: u64,
 
+    /// 捕获量 < 真实总量时为 `true`。**与 `stdout_len` 正交**：
+    /// 一个说"有没有被截"，一个说"一共多少"。
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+
     pub timed_out: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<String>,
+
+    /// 从 spawn 成功到 wait 返回的墙钟毫秒。**不含**排队与序列化时间
+    /// （那是另一件事：把它们混进来会让 T0 的数字无法归因）。
+    pub duration_ms: u64,
 
     /// 本次实际生效的沙箱姿态。
     pub sandbox: ExecSandbox,
@@ -118,10 +145,15 @@ mod tests {
             exit_code: 1,
             stdout: String::new(),
             stderr: "No such file or directory".into(),
+            stdout_encoding: PayloadEncoding::Utf8,
+            stderr_encoding: PayloadEncoding::Utf8,
             stdout_len: 0,
             stderr_len: 25,
+            stdout_truncated: false,
+            stderr_truncated: false,
             timed_out: false,
             signal: None,
+            duration_ms: 812,
             sandbox: ExecSandbox {
                 level: "full".into(),
                 degraded: false,
@@ -131,5 +163,45 @@ mod tests {
         let s = serde_json::to_string(&r).expect("serialize");
         assert!(s.contains("\"exit_code\":1"));
         assert!(!s.contains("\"error\""), "命令失败不得包装成 error");
+    }
+
+    #[test]
+    fn encoding_field_serializes_as_utf8_or_base64_only() {
+        // 枚举锁死取值：`"lossy"` 在类型层面就不存在（04 §2.3）
+        assert_eq!(
+            serde_json::to_string(&PayloadEncoding::Utf8).expect("ser"),
+            "\"utf8\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PayloadEncoding::Base64).expect("ser"),
+            "\"base64\""
+        );
+    }
+
+    #[test]
+    fn truncation_and_true_length_are_independent_fields() {
+        // 一个说"有没有被截"，一个说"一共多少"；合并任何一个都会丢信息
+        let r = ExecResult {
+            exit_code: 0,
+            stdout: "x".repeat(1024),
+            stderr: String::new(),
+            stdout_encoding: PayloadEncoding::Utf8,
+            stderr_encoding: PayloadEncoding::Utf8,
+            stdout_len: 200_000,
+            stderr_len: 0,
+            stdout_truncated: true,
+            stderr_truncated: false,
+            timed_out: false,
+            signal: None,
+            duration_ms: 3,
+            sandbox: ExecSandbox {
+                level: "full".into(),
+                degraded: false,
+                net: NetMode::Isolated,
+            },
+        };
+        let s = serde_json::to_string(&r).expect("serialize");
+        assert!(s.contains("\"stdout_len\":200000"));
+        assert!(s.contains("\"stdout_truncated\":true"));
     }
 }

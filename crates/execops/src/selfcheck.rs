@@ -17,6 +17,7 @@ use sandbox::{build_argv_full, CallerIdentity, HostLayout};
 
 use crate::bwrap::PinnedBwrap;
 use crate::spawn;
+use crate::ErrorResult;
 
 /// 沙箱内用来验证"能起来"的命令。绝对路径：`--clearenv` 之后没有 PATH。
 const PROBE_COMMAND: &str = "/usr/bin/true";
@@ -26,7 +27,7 @@ pub fn f2_hard_switch(
     pinned: &PinnedBwrap,
     caller: CallerIdentity,
     layout: &HostLayout,
-) -> Result<(), ErrorData> {
+) -> ErrorResult<()> {
     let params = ExecParams {
         argv: vec![PROBE_COMMAND.to_string()],
         // cwd 必须是真实存在且**不是 `/`** 的目录：`/` 会被当作可写根绑进去（见 sandbox 的守卫）。
@@ -49,31 +50,41 @@ pub fn f2_hard_switch(
     );
 
     let outcome = spawn::run(&argv, None, Duration::from_secs(10), 8192).map_err(|e| {
-        ErrorData::new(ErrorCode::SandboxUnavailable)
-            .reason(Reason::BwrapStartFailed)
-            .message(format!(
-                "cannot spawn bwrap with hard-switch flags: {e} (userns may be disabled)"
-            ))
-            .hint("检查 kernel.apparmor_restrict_unprivileged_userns 与 user.max_user_namespaces")
+        unavailable(
+            format!("cannot spawn bwrap with hard-switch flags: {e} (userns may be disabled)"),
+            Some("检查 kernel.apparmor_restrict_unprivileged_userns 与 user.max_user_namespaces"),
+        )
     })?;
 
     if outcome.timed_out {
-        return Err(ErrorData::new(ErrorCode::SandboxUnavailable)
-            .reason(Reason::BwrapStartFailed)
-            .message("sandbox self-check timed out after 10s; bwrap is hung, not merely failing"));
+        return Err(unavailable(
+            "sandbox self-check timed out after 10s; bwrap is hung, not merely failing".to_string(),
+            None,
+        ));
     }
 
     if outcome.exit_code != Some(0) {
-        let stderr = spawn::bytes_to_text(&outcome.stderr);
-        return Err(ErrorData::new(ErrorCode::SandboxUnavailable)
-            .reason(Reason::BwrapStartFailed)
-            .message(format!(
+        let stderr = spawn::diagnostic_text(&outcome.stderr);
+        return Err(unavailable(
+            format!(
                 "bwrap exited {:?} with hard-switch flags; stderr: {}",
                 outcome.exit_code,
                 stderr.trim()
-            ))
-            .hint("这是 F2：bwrap 存在但建不出 user namespace，不是 bwrap 没装"));
+            ),
+            Some("这是 F2：bwrap 存在但建不出 user namespace，不是 bwrap 没装"),
+        ));
     }
 
     Ok(())
+}
+
+/// 构造 `SANDBOX_UNAVAILABLE` + `bwrap_start_failed`（`Box` 见 [`crate::ErrorResult`]）。
+fn unavailable(message: String, hint: Option<&str>) -> Box<ErrorData> {
+    let mut e = ErrorData::new(ErrorCode::SandboxUnavailable)
+        .reason(Reason::BwrapStartFailed)
+        .message(message);
+    if let Some(h) = hint {
+        e = e.hint(h);
+    }
+    Box::new(e)
 }

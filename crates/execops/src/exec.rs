@@ -18,6 +18,7 @@ use sandbox::{build_argv_full, CallerIdentity, HostLayout};
 
 use crate::bwrap::PinnedBwrap;
 use crate::spawn::{self, SpawnError};
+use crate::ErrorResult;
 
 /// 一次 exec 的全部输入。
 ///
@@ -36,11 +37,13 @@ pub struct ExecRequest<'a> {
 ///
 /// **非 0 退出码不是 error**：它原样进 `exit_code`，`error` 字段为空（D16 / 04 §2.7 纪律 4）。
 /// **超时也不是 error**：`timed_out=true` + `exit_code=124` + `signal="SIGKILL"`。
-pub fn exec(req: &ExecRequest<'_>) -> Result<ExecResult, ErrorData> {
+pub fn exec(req: &ExecRequest<'_>) -> ErrorResult<ExecResult> {
     if req.params.argv.is_empty() {
-        return Err(ErrorData::new(ErrorCode::InvalidParams)
-            .field("argv")
-            .message("argv must contain at least one element"));
+        return Err(Box::new(
+            ErrorData::new(ErrorCode::InvalidParams)
+                .field("argv")
+                .message("argv must contain at least one element"),
+        ));
     }
 
     let timeout_ms = req.params.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
@@ -76,14 +79,27 @@ pub fn exec(req: &ExecRequest<'_>) -> Result<ExecResult, ErrorData> {
         },
     };
 
+    // 载荷字段一律走 decode（非 UTF-8 → base64），**绝不 lossy**（04 §2.3）。
+    let (stdout, stdout_encoding) = spawn::decode(&outcome.stdout);
+    let (stderr, stderr_encoding) = spawn::decode(&outcome.stderr);
+
+    // 截断标志与真实长度是两件事：一个说"有没有被截"，一个说"一共多少"。
+    let stdout_truncated = outcome.stdout_len > outcome.stdout.len() as u64;
+    let stderr_truncated = outcome.stderr_len > outcome.stderr.len() as u64;
+
     Ok(ExecResult {
         exit_code,
-        stdout: spawn::bytes_to_text(&outcome.stdout),
-        stderr: spawn::bytes_to_text(&outcome.stderr),
+        stdout,
+        stderr,
+        stdout_encoding,
+        stderr_encoding,
         stdout_len: outcome.stdout_len,
         stderr_len: outcome.stderr_len,
+        stdout_truncated,
+        stderr_truncated,
         timed_out: outcome.timed_out,
         signal: spawn::signal_to_name(outcome.signal),
+        duration_ms: u64::try_from(outcome.duration.as_millis()).unwrap_or(u64::MAX),
         sandbox: ExecSandbox {
             level: req.sandbox_level.to_string(),
             // T0 不开 interop，所以永远不 degraded；开了 interop 才置 true 并写明原因（04 §4.6.3）。
@@ -94,8 +110,8 @@ pub fn exec(req: &ExecRequest<'_>) -> Result<ExecResult, ErrorData> {
 }
 
 /// 把 `SpawnError` 归一成协议错误。**唯一**的错误形状出口。
-fn map_spawn_error(e: SpawnError) -> ErrorData {
-    match e {
+fn map_spawn_error(e: SpawnError) -> Box<ErrorData> {
+    Box::new(match e {
         SpawnError::EmptyArgv => ErrorData::new(ErrorCode::InvalidParams)
             .field("argv")
             .message("argv must contain at least one element"),
@@ -108,5 +124,5 @@ fn map_spawn_error(e: SpawnError) -> ErrorData {
         ),
         SpawnError::CollectorPanic => ErrorData::new(ErrorCode::Internal)
             .message("output collector panicked (internal bug)"),
-    }
+    })
 }

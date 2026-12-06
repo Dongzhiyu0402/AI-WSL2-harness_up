@@ -74,8 +74,6 @@ pub fn run(
         return Err(SpawnError::EmptyArgv);
     }
 
-    let started = Instant::now();
-
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     cmd.stdin(if stdin_bytes.is_some() {
@@ -90,6 +88,9 @@ pub fn run(
 
     let mut child = cmd.spawn().map_err(SpawnError::Io)?;
     let pid = child.id();
+    // 计时起点放在 spawn 成功之后：`duration_ms` 的语义是"从 spawn 成功到 wait 返回"，
+    // 不含 fork/exec 的准备时间（那部分在 T0 另有单独指标）。
+    let started = Instant::now();
 
     let stdout = child
         .stdout
@@ -206,10 +207,23 @@ fn kill_group(pid: u32) {
     }
 }
 
-/// 把字节转成 `String`。非 UTF-8 的输出按 `from_utf8_lossy` 处理，
-/// **这是 T0 的已知缺口**（04 §2.3 要求"绝不静默替换非法字节"，那需要
-/// `stdout_encoding` 字段走 base64，proto 的 T0 形状里还没有）。
-pub fn bytes_to_text(bytes: &[u8]) -> String {
+/// 把捕获字节转成**协议字段**的内容与编码（04 §2.3）。
+///
+/// 合法 UTF-8 → 原样字符串 + `utf8`；不合法 → **原始字节的 base64** + `base64`。
+/// **绝不 lossy**：`from_utf8_lossy` 会把非法字节替换成 U+FFFD，那就是"静默替换非法字节"
+/// —— 二进制输出会被悄悄改坏，而且调用方无从发现。
+pub fn decode(bytes: &[u8]) -> (String, proto::PayloadEncoding) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_string(), proto::PayloadEncoding::Utf8),
+        Err(_) => (crate::b64::encode(bytes), proto::PayloadEncoding::Base64),
+    }
+}
+
+/// 只给**诊断信息**用的宽松转换（错误 message / `detail.hint`）。
+///
+/// 名字里带 `diagnostic` 是刻意的：它绝不允许出现在 `stdout`/`stderr` 这种载荷字段里，
+/// 那些字段必须走 [`decode`]。有个名字管着，比写一句注释管用。
+pub fn diagnostic_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 

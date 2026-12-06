@@ -156,6 +156,7 @@ fn compose(bwrap: &Path, plan: &Plan) -> Vec<String> {
     out.push("--dev".to_string());
     out.push("/dev".to_string());
     // /tmp /run /var/tmp 一律 tmpfs：/run 为 tmpfs 同时是 interop 堵法之一（A3）
+    // volatile-ok: 这里是**在沙箱内挂 tmpfs**，不是把我们的状态写进宿主的 /tmp（D35）。
     for dir in ["/tmp", "/run", "/var/tmp"] {
         out.push("--tmpfs".to_string());
         out.push(dir.to_string());

@@ -10,6 +10,11 @@ fn sh(script: &str) -> Vec<String> {
     vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()]
 }
 
+/// 载荷断言走 `decode`（与生产同一条路径），不走诊断用的宽松转换。
+fn text(bytes: &[u8]) -> String {
+    decode(bytes).0
+}
+
 #[test]
 fn exit_zero_is_clean() {
     let out = run(&sh("exit 0"), None, Duration::from_secs(10), 4096).expect("spawn");
@@ -30,7 +35,7 @@ fn nonzero_exit_is_a_result_not_an_error() {
 #[test]
 fn stdout_is_collected() {
     let out = run(&sh("printf hi"), None, Duration::from_secs(10), 4096).expect("spawn");
-    assert_eq!(bytes_to_text(&out.stdout), "hi");
+    assert_eq!(text(&out.stdout), "hi");
     assert_eq!(out.stdout_len, 2);
 }
 
@@ -38,7 +43,7 @@ fn stdout_is_collected() {
 fn stderr_is_collected_separately() {
     let out = run(&sh("printf oops 1>&2"), None, Duration::from_secs(10), 4096).expect("spawn");
     assert!(out.stdout.is_empty());
-    assert_eq!(bytes_to_text(&out.stderr), "oops");
+    assert_eq!(text(&out.stderr), "oops");
 }
 
 #[test]
@@ -50,7 +55,7 @@ fn stdin_is_written_to_the_child() {
         4096,
     )
     .expect("spawn");
-    assert_eq!(bytes_to_text(&out.stdout), "abc");
+    assert_eq!(text(&out.stdout), "abc");
     assert!(out.stdin_write_error.is_none());
 }
 
@@ -78,7 +83,7 @@ fn timeout_keeps_partial_output() {
     )
     .expect("spawn");
     assert!(out.timed_out);
-    assert_eq!(bytes_to_text(&out.stdout), "before", "已收集的部分不许丢");
+    assert_eq!(text(&out.stdout), "before", "已收集的部分不许丢");
 }
 
 #[test]
@@ -116,4 +121,23 @@ fn missing_binary_maps_to_io_error() {
         run(&argv, None, Duration::from_secs(1), 16),
         Err(SpawnError::Io(_))
     ));
+}
+
+#[test]
+fn invalid_utf8_goes_to_base64_never_lossy() {
+    // 04 §2.3：绝不静默替换非法字节。0xFF 不是合法 UTF-8 起始字节。
+    let out = run(&sh(r"printf '\377'"), None, Duration::from_secs(10), 4096).expect("spawn");
+    assert_eq!(out.stdout, vec![0xff]);
+
+    let (payload, encoding) = decode(&out.stdout);
+    assert_eq!(encoding, proto::PayloadEncoding::Base64);
+    assert_eq!(payload, "/w==", "必须是原始字节的 base64，不是 U+FFFD");
+    assert!(!payload.contains('\u{fffd}'), "出现替换字符就说明走了 lossy");
+}
+
+#[test]
+fn valid_utf8_stays_text() {
+    let (payload, encoding) = decode("你好".as_bytes());
+    assert_eq!(encoding, proto::PayloadEncoding::Utf8);
+    assert_eq!(payload, "你好");
 }

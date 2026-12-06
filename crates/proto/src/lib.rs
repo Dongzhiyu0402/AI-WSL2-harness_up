@@ -3,10 +3,6 @@
 //! 硬约束 R-1：本 crate 不依赖任何内部 crate，也不做任何 IO。
 //! 需要读 `RLIMIT_STACK`、`realpath`、`spawn` 的东西一律不进这里。
 
-// `ErrorData` 是协议形状（8 个可选 detail 字段，约 270 字节）。装箱只是把同样的字节
-// 挪到堆上再解一次引用，而这条错误在成功路径上根本不构造 —— 明确 allow，见 execops/lib.rs。
-#![allow(clippy::result_large_err)]
-
 pub mod envelope;
 pub mod error_data;
 pub mod errors;
@@ -23,7 +19,7 @@ pub use limits::{
     MAX_STDIN_INLINE_BYTES, MAX_TIMEOUT_MS, MIN_MAX_OUTPUT_BYTES, MIN_TIMEOUT_MS, PATH_MAX,
     SESSION_TTL_MS,
 };
-pub use ops::exec::{ExecParams, ExecResult, ExecSandbox};
+pub use ops::exec::{ExecParams, ExecResult, ExecSandbox, PayloadEncoding};
 pub use ops::hello::{
     Assertions, BackendInfo, BwrapInfo, DistroInfo, HelloParams, HelloResult, LimitsInfo,
     SandboxInfo, PROTO_VERSION,

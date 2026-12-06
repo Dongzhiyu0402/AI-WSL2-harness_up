@@ -88,7 +88,7 @@ pub fn run_uid_assert(
         Ok(t) => t,
         Err(e) => {
             // 带上探针自己的 stderr：区分"bwrap 起不来"与"脚本写失败"全靠它
-            let stderr = spawn::bytes_to_text(&outcome.stderr);
+            let stderr = spawn::diagnostic_text(&outcome.stderr);
             return UidAssertOutcome::ReadFailed {
                 raw: format!(
                     "cannot read {}: {e}; probe exit={:?}; stderr={}",
@@ -103,7 +103,7 @@ pub fn run_uid_assert(
     let host_owner = match std::fs::metadata(&spec.owner_file) {
         Ok(meta) => meta.uid(),
         Err(e) => {
-            let stderr = spawn::bytes_to_text(&outcome.stderr);
+            let stderr = spawn::diagnostic_text(&outcome.stderr);
             return UidAssertOutcome::ReadFailed {
                 raw: format!(
                     "cannot stat {}: {e}; probe exit={:?}; stderr={}",

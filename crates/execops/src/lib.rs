@@ -11,11 +11,24 @@
 //! 4. **重试边界显式**：exec 是"写"语义（命令可能已执行），**零自动重试**。
 //! 5. **环境不许可预测**：spawn 前 `env_clear()`，沙箱内环境只由 `--setenv` 白名单构造。
 
-// `ErrorData` 是协议形状（8 个可选 detail 字段，约 270 字节），作为 `Err` 返回会触发
-// clippy::result_large_err。装箱只是把同样的字节挪到堆上、再解一次引用，而这条错误
-// **在成功路径上根本不构造** —— 所以明确 allow，而不是为了过 lint 去改协议形状。
-#![allow(clippy::result_large_err)]
+use proto::ErrorData;
 
+/// 本 crate 的错误返回形状：`Result<T, Box<ErrorData>>`。
+///
+/// 为什么装箱而不是 `Result<T, ErrorData>`：`ErrorData` 实测 **≈270 字节**
+/// （`detail` 里 8 个 `Option<String>`，每个 24 字节），直接做 `Err` 会把**每个**
+/// 返回点的栈帧撑大 —— 这正是 `clippy::result_large_err` 的 128 字节门槛所针对的。
+///
+/// 成本只落在**失败路径**（本来就要分配一次），成功路径上 `Box` 是 8 字节指针。
+/// 这里用类型别名统一，而不是在每个文件写一遍 `#[allow]`：allow 会把以后新加的
+/// 同类签名一起放过，别名不会。
+///
+/// **复议点（M1）**：不要为了"少一次分配"改回 `Result<T, ErrorData>` —— 那样 lint 与
+/// 栈占用都会回来。若失败路径真的变热，该改的是 `ErrorData` 的形状（`detail` 的 8 个
+/// `Option<String>` 收成一个 boxed 子结构），而不是这一层。
+pub type ErrorResult<T> = Result<T, Box<ErrorData>>;
+
+pub mod b64;
 pub mod bwrap;
 pub mod collect;
 pub mod exec;
@@ -34,8 +47,8 @@ pub use collect::Collected;
 pub use exec::{exec, ExecRequest};
 pub use rlimit::{effective_argv_total, read_rlimit_stack};
 pub use selfcheck::f2_hard_switch;
-pub use spawn::{bytes_to_text, run as spawn_run, signal_to_name, SpawnError, SpawnOutcome};
-pub use statepath::{
-    ensure_dir, new_session_id, scratch_dir, state_root, StatePathError,
+pub use spawn::{
+    decode, diagnostic_text, run as spawn_run, signal_to_name, SpawnError, SpawnOutcome,
 };
+pub use statepath::{ensure_dir, new_session_id, scratch_dir, state_root, StatePathError};
 pub use uidcheck::{run_uid_assert, to_error as uid_assert_error};

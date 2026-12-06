@@ -35,7 +35,18 @@
 
 `DECISIONS.md` 的 P02 / P03 / P09，均不阻塞 M0。
 
-## 门禁与脚本现状（2026-12-05 14:50）
+## 门禁与脚本现状（2026-12-06 更新）
+
+- 代码：`proto`（14 文件 / 38 单测，**已编译过 36 个，拆分后待重编**）、`sandbox`（6 文件 / 26 单测，**未编译**）、`execops`（12 文件 / 44 单测，**未编译**）、`wslbridge`(bin) **未开始**。
+- 零 `#[allow]`、零 `#[ignore]`、零 `todo!`；全部文件 ≤300 行（G03）；`mod` ↔ 文件全对齐。
+- 编译命令（只有用户能跑，`wsl.exe` 对本团是黑名单）：`cargo fmt --all && cargo build --workspace && cargo test --workspace`，预期 3 个测试二进制、约 108 个测试。
+- 门禁 `wb_gates.py` 27+ 条：上一次真机 `PASS 13 / FAIL 0 / SKIP 16`（WB14 已实现待编译、WB22/WB25 因 sandbox 刚出现将翻为 FAIL，属预期）。
+
+## 下一步（≤3）
+
+1. **用户跑一次 workspace 编译**（唯一阻塞项）。
+2. 编译绿后，后端做 `wslbridge`(bin) + `--bench-t0`，同时补齐 WB22/WB25 要求的 `_danger_unsafe_no_sandbox` feature 与 `build.rs` 编译期阻断。
+3. 拿到 `--bench-t0` 的 p50/p99 → 按 T0 判据（p50 ≤25ms / p99 ≤60ms）决定 M1 继续或停。
 
 - `wb_gates.py` **27 条**：`PASS 3 / FAIL 0 / SKIP 24`。24 条绝大多数因「无 Rust 源码」**不可判**，不是通过。
 - 已落地 6 个本机脚本：`scripts/setup/00-probe.ps1`、`01-bootstrap.ps1`、`02-m0-baseline.ps1`（早期简化版，不作判据）、`03-apparmor-userns.sh`、`04-check-userns.sh`、`05-check-uid-mapping.sh`、`06-check-uid-flag.sh`；`scripts/perf/run_m0.ps1`、`run_analyze.ps1`、`selftest_contract.py`、`analyze.py`。
