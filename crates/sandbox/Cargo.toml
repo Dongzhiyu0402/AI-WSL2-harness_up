@@ -1,0 +1,17 @@
+[package]
+name = "sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "bwrap argv 构造。纯函数：params → argv 字符串数组。不 spawn、不做 IO（R-3）"
+
+[dependencies]
+proto.workspace = true
+
+# 故意的窄依赖表：本 crate **不许**出现 libc / std::process / std::fs。
+# R-3 要求"只生成 argv，不 spawn"，少了 libc 与 process 依赖，
+# 这条规则就是编译期强制的，而不是靠人记得。
+
+[dev-dependencies]
+serde_json.workspace = true

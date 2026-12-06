@@ -1,10 +1,11 @@
 [workspace]
 resolver = "2"
 # 只声明**真实存在**的 crate（C5：不建空壳）。
-# sandbox / execops / wslbridge 三个 crate 在 T0 的后续任务里建，届时再往这里加。
-# 之前它们被提前声明过，结果 `cargo build` 在第一步就因找不到 manifest 失败 —— 空壳不只是多余，是直接让构建不可用。
+# sandbox 已落盘；execops / wslbridge 在后续步骤建出来后再往这里加。
+# 提前声明会让 `cargo build` 在第一步就因找不到 manifest 失败 —— 空壳不只是多余，是直接让构建不可用。
 members = [
     "crates/proto",
+    "crates/sandbox",
 ]
 
 # 版本策略：只写大版本，不写 `latest`、不写小版本（08 §1）
