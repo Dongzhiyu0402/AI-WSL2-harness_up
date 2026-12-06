@@ -76,7 +76,7 @@ class Finding:
     def __init__(self, rule, status, where="", msg=""):
         self.rule = rule
         self.severity = RULES[rule][0]
-        self.status = status          # PASS / FAIL / SKIP
+        self.status = status          # PASS / FAIL / SKIP / REVIEW（需人工复核）
         self.where = where
         self.msg = msg
 
@@ -432,19 +432,54 @@ def wb13(files, root, ctx):
     return Finding("WB13", "PASS", msg="权限 + peer 校验齐全")
 
 
+# 「假成功默认分支」只能看形状，判不了语义 —— 见 wb14 里的说明。
+FAKE_SUCCESS_RX = r"_\s*=>\s*(?:Ok\s*\(|json!\s*\(\s*\{\s*\}\s*\))"
+
+
 def wb14(files, root, ctx):
-    """JSON-RPC 边界四件。"""
+    """JSON-RPC 边界四件 + 一条「不可自动判」的人工复核项。
+
+    命名说明：契约（04 §2.1）里这套东西叫 **method**，实现按契约命名成 `Method`。
+    早期判据只认 `enum *Op` / `Op::`，把 `enum Method` 判成缺失 —— 那是门禁的命名假设错，
+    不是实现缺口。**放宽只放宽命名，判据不松**：完全没有任何 method/op 枚举仍判 FAIL。
+
+    「假成功默认分支」为什么只能 REVIEW：
+      形状上 `_ => Ok(...)` 既可能是假成功（回了 `result`），也可能把错误包在 Ok 里的合法兜底。
+      要判死必须知道返回的是 `result` 还是 `error` —— **这是语义，不是形状**。
+      正则判不准，所以**不假装能判**：只标 REVIEW 交人工/脚本复核。
+      宁可诚实标成不可判，也不要用一条查不准的规则给自己一个假的绿灯。
+    """
     blob = "\n".join(read(p) for p in files)
     if not re.search(r"jsonrpc|JsonRpc|\"method\"", blob, re.I):
         return Finding("WB14", "SKIP", msg="尚无 JSON-RPC 实现")
-    need = {"op 枚举": r"enum\s+\w*Op\b|Op::|op_name|match\s+.*op",
+    need = {"op 枚举": r"enum\s+\w*(?:Op|Method)\b|(?:Op|Method)::|op_name",
             "参数校验": r"serde\(deny_unknown_fields\)|validate|deserialize|from_value",
             "帧上限": r"MAX_FRAME|frame_limit|max_frame|take\s*\(",
-            "嵌套深度": r"MAX_DEPTH|max_depth|recursion_limit|disable_recursion"}
+            "嵌套深度": r"MAX_DEPTH|MAX_JSON_DEPTH|max_depth|recursion_limit|disable_recursion"}
     miss = [k for k, pat in need.items() if not re.search(pat, blob, re.I)]
     if miss:
         return Finding("WB14", "FAIL", where=", ".join(miss),
                        msg=f"协议层缺 {miss}（S19 会直接打这些）")
+
+    suspect = []
+    for p in files:
+        text = read(p)
+        if not re.search(r"enum\s+\w*(?:Op|Method)\b|(?:Op|Method)::", text):
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            # 注释不是代码：2026-12-05 真机首跑命中的是 method.rs 的 `//!` 说明注释
+            # （内容恰好是"为什么不用 `match method { ... _ => Ok(json!({})) }`"），
+            # 那是在解释为什么不这么做，不是真的这么做了。
+            if stripped.startswith("//") or stripped.startswith("*") or stripped.startswith("/*"):
+                continue
+            if re.search(FAKE_SUCCESS_RX, line):
+                suspect.append((p, i, stripped[:110]))
+    if suspect:
+        return Finding("WB14", "REVIEW", fmt(suspect, root),
+                       "出现 `_ => Ok(...)` / `_ => json!({})` 形状的默认分支："
+                       "**正则判不了它是假成功还是合法兜底**（要看返回的是 result 还是 error，"
+                       "这是语义不是形状）→ 交人工/脚本复核，不给绿灯")
     return Finding("WB14", "PASS")
 
 
@@ -932,6 +967,7 @@ def report(root, files, findings, as_json=False):
     fails = [f for f in findings if f.status == "FAIL"]
     skips = [f for f in findings if f.status == "SKIP"]
     passes = [f for f in findings if f.status == "PASS"]
+    reviews = [f for f in findings if f.status == "REVIEW"]
     if as_json:
         print(json.dumps({"root": str(root), "rust_files": len(files),
                           "findings": [f.as_dict() for f in findings],
@@ -944,6 +980,10 @@ def report(root, files, findings, as_json=False):
         sev = f.severity
         if f.status == "PASS":
             print(f"{f.rule} {sev}  PASS  {f.msg}")
+        elif f.status == "REVIEW":
+            print(f"{f.rule} {sev}  REVIEW  {f.msg}")
+            if f.where:
+                print(f"    {f.where}")
         elif f.status == "FAIL":
             print(f"{f.rule} {sev}  FAIL — {f.msg}")
             if f.where:
@@ -951,7 +991,12 @@ def report(root, files, findings, as_json=False):
         else:
             print(f"{f.rule} {sev}  SKIP  {f.msg}")
     print("-" * 78)
-    print(f"PASS {len(passes)} / FAIL {len(fails)} / SKIP {len(skips)}")
+    tail = f" / REVIEW {len(reviews)}" if reviews else ""
+    print(f"PASS {len(passes)} / FAIL {len(fails)} / SKIP {len(skips)}{tail}")
+    if reviews:
+        print("\n需人工复核（不可自动判；既不算通过也不算失败，交付前必须有结论）：")
+        for f in reviews:
+            print(f"  · {f.rule} — {f.msg}")
     p0 = [f for f in fails if f.severity == "P0"]
     p1 = [f for f in fails if f.severity == "P1"]
     if p0:
@@ -998,6 +1043,20 @@ def selftest():
         "WB27|bat_bom": {"scripts/b.bat": b"\xef\xbb\xbf@echo off\r\n"},  # bat 带 BOM → FAIL
         "WB28": {"README.md": '# x\n\nL4 实测显示本工具提速明显，快得多。\n'},  # 缺 N 与 ext4 → FAIL
         "WB29": {"src/work.rs": 'let d = tempfile::tempdir()?; let s = "/tmp/wslbridge/x";'},
+        # WB14 三条：① 完全没有 method/op 枚举 → FAIL；② 枚举 + 假成功默认分支 → REVIEW
+        "WB14|op_enum_missing": {"src/proto.rs":
+            'pub const JSONRPC: &str = "2.0"; // method 分发\n'
+            'pub fn handle(v: serde_json::Value) -> serde_json::Value {'
+            ' serde_json::from_value(v).unwrap_or_default() }'},
+        "WB14|fake_success": {"src/proto.rs":
+            'pub const JSONRPC: &str = "2.0"; // method 分发\n'
+            'pub enum Method { Hello, Exec }\n'
+            'pub const MAX_FRAME: usize = 16 << 20;\n'
+            'pub const MAX_JSON_DEPTH: usize = 64;\n'
+            'pub fn dispatch(v: serde_json::Value) -> Result<Value, E> {\n'
+            '  let m: Method = serde_json::from_value(v)?;\n'
+            '  match m { Method::Hello => Ok(json!({})), _ => Ok(json!({})) }\n'
+            '}'},
     }
     GOOD = {
         "WB01": {"src/sandbox.rs": 'fn run(){ let mut c=Command::new("bwrap"); c.env_clear();'
@@ -1061,10 +1120,11 @@ def selftest():
             put(root, mapping)
             _, fs = run(root, only=[rid])
             got = fs[0].status if fs else "NONE"
-            if got != "FAIL":
-                fails.append(f"{key} 坏样本未命中（得到 {got}）")
+            want = "REVIEW" if key.endswith("fake_success") else "FAIL"
+            if got != want:
+                fails.append(f"{key} 坏样本未命中（期望 {want}，得到 {got}）")
             else:
-                print(f"  ok  {key} 坏样本命中")
+                print(f"  ok  {key} 坏样本命中（{want}）")
 
         # 干净工程：9 条规则一次跑，不许误报
         clean(root, src)
@@ -1080,6 +1140,13 @@ def selftest():
         merged["README.md"] = ('# wslbridge\n\n沙箱内只能看到发行版原生文件；宿主路径不进沙箱。\n'
                               '本工具**不判断被执行内容本身是否安全**。\n'
                               'L4 口径示例：N=120，项目未迁进 ext4，故不宣称提速。\n')
+        merged["src/proto.rs"] = (
+            'pub const JSONRPC: &str = "2.0";\n'
+            'pub enum Method { Hello, Exec }\n'
+            'pub const MAX_JSON_DEPTH: usize = 64;\n'
+            'pub fn dispatch(m: Method) -> Result<Value, E> {'
+            ' match m { Method::Hello => Ok(json!({})), Method::Exec => Ok(json!({})) } }\n'
+            '// serde(deny_unknown_fields) + frame limit: take(16MiB)\n')
         merged["src/state.rs"] = ('fn d() -> io::Result<()> {'
                                   ' let base = std::env::var("XDG_STATE_HOME")?;'
                                   ' let _ = tempfile::tempdir_in(base)?; Ok(()) }')
@@ -1091,7 +1158,7 @@ def selftest():
                              ' { panic!("release must not enable _danger_*") } }')
         put(root, {"build.rs": merged.pop("build.rs")})
         put(root, merged)
-        _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24", "WB26", "WB27", "WB28", "WB29"])
+        _, fs = run(root, only=list(GOOD) + ["WB02", "WB13", "WB22", "WB24", "WB26", "WB27", "WB28", "WB29", "WB14"])
         for f in fs:
             if f.status == "FAIL":
                 fails.append(f"{f.rule} 干净样本误报 — {f.msg}")
