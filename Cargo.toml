@@ -7,6 +7,7 @@ members = [
     "crates/proto",
     "crates/sandbox",
     "crates/execops",
+    "crates/wslbridge",
 ]
 
 # 版本策略：只写大版本，不写 `latest`、不写小版本（08 §1）

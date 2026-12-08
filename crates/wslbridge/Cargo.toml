@@ -1,0 +1,17 @@
+[package]
+name = "wslbridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "stdio NDJSON 后端：hello / exec / --bench-t0"
+
+[[bin]]
+name = "wslbridge"
+path = "src/main.rs"
+
+[dependencies]
+proto.workspace = true
+sandbox.workspace = true
+execops.workspace = true
+serde_json.workspace = true
