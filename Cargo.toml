@@ -22,8 +22,11 @@ serde_json = "1"
 libc = "0.2"
 
 proto = { path = "crates/proto" }
-# sandbox / execops 的 path 依赖在建出对应 crate 后再加。
-# 提前写在这里会让 cargo 在解析阶段就报错（找不到 manifest）。
+sandbox = { path = "crates/sandbox" }
+execops = { path = "crates/execops" }
+# 注意：这里每加一条，对应 crate 必须已存在。
+# 早先只声明 proto 时删掉过 sandbox/execops，结果 execops 一落地就报
+# "dependency.sandbox was not found in workspace.dependencies" —— 删得太早和加得太早一样会红。
 
 [profile.release]
 opt-level = 3
