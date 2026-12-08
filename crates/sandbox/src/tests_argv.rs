@@ -10,7 +10,7 @@ use proto::ExecParams;
 
 use crate::argv::{build_argv, build_argv_full, build_argv_with_layout, build_probe_argv};
 use crate::probe::{a10_inner_script, a10_spec};
-use crate::spec::{effective_cwd, HostLayout, DEFAULT_PATH};
+use crate::spec::{effective_cwd, HostLayout, ProbeSpec, DEFAULT_PATH};
 
 fn params_with(argv: &[&str], cwd: Option<&str>) -> ExecParams {
     let mut p: ExecParams = serde_json::from_str(r#"{"argv":["true"]}"#).expect("baseline params");
@@ -237,10 +237,19 @@ fn usr_merge_uses_symlink_not_bind() {
 fn probe_argv_reuses_the_exec_construction() {
     // C1：探针与 exec 必须由同一份构造逻辑产出，差异只有 scratch 的 --bind 与末尾命令。
     let p = params_with(&["true"], Some("/home/u/proj"));
-    let spec = a10_spec("/home/u/.cache/wslbridge/scratch/s-1");
+    // 两个 spec 是两种东西，别混：
+    //   ProbeSpec   —— 构造 argv 用（cwd + scratch）
+    //   UidProbeSpec—— 判定用（从 scratch 派生 in_id_file / owner_file）
+    // 混用会让「构造」和「判定」各测一半，而这正是 C1 要防的事。
+    let scratch = "/home/u/.cache/wslbridge/scratch/s-1";
+    let probe_spec = ProbeSpec {
+        cwd: "/home/u/proj".to_string(),
+        scratch: scratch.to_string(),
+    };
+    let uid_spec = a10_spec(scratch);
     let exec_argv = build_argv(bwrap(), 1000, 1000, &p);
-    let probe_argv = build_probe_argv(bwrap(), 1000, 1000, &spec);
-    assert!(a10_inner_script(&spec).contains("id -u"));
+    let probe_argv = build_probe_argv(bwrap(), 1000, 1000, &probe_spec);
+    assert!(a10_inner_script(&uid_spec).contains("id -u"));
 
     let binds = |v: &[String]| v.iter().filter(|a| a.as_str() == "--bind").count();
     assert_eq!(
