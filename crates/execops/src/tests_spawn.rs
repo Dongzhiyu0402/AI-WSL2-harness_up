@@ -110,7 +110,10 @@ fn signal_death_is_reported_not_masked() {
 
 #[test]
 fn empty_argv_is_rejected_without_spawning() {
-    assert!(matches!(run(&[], None, Duration::from_secs(1), 16), Err(SpawnError::EmptyArgv)));
+    assert!(matches!(
+        run(&[], None, Duration::from_secs(1), 16),
+        Err(SpawnError::EmptyArgv)
+    ));
 }
 
 #[test]
@@ -132,7 +135,10 @@ fn invalid_utf8_goes_to_base64_never_lossy() {
     let (payload, encoding) = decode(&out.stdout);
     assert_eq!(encoding, proto::PayloadEncoding::Base64);
     assert_eq!(payload, "/w==", "必须是原始字节的 base64，不是 U+FFFD");
-    assert!(!payload.contains('\u{fffd}'), "出现替换字符就说明走了 lossy");
+    assert!(
+        !payload.contains('\u{fffd}'),
+        "出现替换字符就说明走了 lossy"
+    );
 }
 
 #[test]

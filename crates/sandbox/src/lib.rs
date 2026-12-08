@@ -21,7 +21,9 @@ pub use argv::{
     build_argv, build_argv_full, build_argv_with_layout, build_probe_argv,
     build_probe_argv_with_layout,
 };
-pub use probe::{a10_inner_script, a10_spec, evaluate_a10, outcome_reason, UidAssertOutcome, UidProbeSpec};
+pub use probe::{
+    a10_inner_script, a10_spec, evaluate_a10, outcome_reason, UidAssertOutcome, UidProbeSpec,
+};
 pub use spec::{
     effective_cwd, effective_env, net_mode_for_t0, CallerIdentity, HostLayout, ProbeSpec,
     DEFAULT_PATH, FORBIDDEN_ENV_KEYS, PASS_THROUGH_ENV_KEYS, SANDBOX_HOSTNAME,

@@ -11,6 +11,7 @@ pub mod method;
 pub mod ops;
 pub mod reason;
 
+pub use envelope::json_depth;
 pub use errors::{ErrorCode, ErrorData, ErrorDetail, Reason};
 pub use limits::{
     clamp_argv_total, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, MAX_ARGV_COUNT,
@@ -19,13 +20,12 @@ pub use limits::{
     MAX_STDIN_INLINE_BYTES, MAX_TIMEOUT_MS, MIN_MAX_OUTPUT_BYTES, MIN_TIMEOUT_MS, PATH_MAX,
     SESSION_TTL_MS,
 };
+pub use method::{method_not_found, Method};
 pub use ops::exec::{ExecParams, ExecResult, ExecSandbox, PayloadEncoding};
 pub use ops::hello::{
     Assertions, BackendInfo, BwrapInfo, DistroInfo, HelloParams, HelloResult, LimitsInfo,
     SandboxInfo, PROTO_VERSION,
 };
-pub use envelope::json_depth;
-pub use method::{method_not_found, Method};
 pub use ops::NetMode;
 
 // 断言放在独立文件里只是为了满足 G03（单文件 ≤300 行）。

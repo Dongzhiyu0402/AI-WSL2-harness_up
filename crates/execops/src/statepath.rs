@@ -141,7 +141,12 @@ mod tests {
     fn volatile_prefixes_are_rejected() {
         // D35 的原样场景：把状态放 /tmp 的第二次 wsl.exe 调用会发现它没了
         // volatile-ok: 这些字面量是**被拒的输入**，不是被使用的路径。
-        for p in ["/tmp/x", "/var/tmp/wslbridge", "/run/user/1000/w", "/dev/shm/s"] {
+        for p in [
+            "/tmp/x",
+            "/var/tmp/wslbridge",
+            "/run/user/1000/w",
+            "/dev/shm/s",
+        ] {
             let err = reject_volatile(Path::new(p)).expect_err("必须拒绝易失路径");
             assert!(matches!(err, StatePathError::Volatile(_)), "{p}");
         }

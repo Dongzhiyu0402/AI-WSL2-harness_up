@@ -12,7 +12,10 @@ fn parses_plain_version() {
 #[test]
 fn parses_distro_suffixed_version() {
     // Debian/Ubuntu 打包常见 0.9.0-1ubuntu1；不许因为后缀就解析失败
-    assert_eq!(parse_version("bubblewrap 0.9.0-1ubuntu1\n"), Some((0, 9, 0)));
+    assert_eq!(
+        parse_version("bubblewrap 0.9.0-1ubuntu1\n"),
+        Some((0, 9, 0))
+    );
 }
 
 #[test]
@@ -83,7 +86,10 @@ fn non_executable_file_is_reported_as_not_executable() {
     std::fs::write(&file, b"#!/bin/sh\nexit 1\n").expect("写测试文件");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("chmod 0644");
 
-    let mode = std::fs::metadata(&file).expect("metadata").permissions().mode();
+    let mode = std::fs::metadata(&file)
+        .expect("metadata")
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o111, 0, "测试前提：我们建的文件必须不可执行");
 
     let err = resolve_bwrap(Some(file.as_path())).expect_err("不可执行的文件必须被拒");

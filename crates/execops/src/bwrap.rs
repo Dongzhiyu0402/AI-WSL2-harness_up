@@ -278,7 +278,10 @@ pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
             Some(v) => v,
             None => continue,
         };
-        let patch = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+        let patch = parts
+            .next()
+            .and_then(|p| p.parse::<u32>().ok())
+            .unwrap_or(0);
         return Some((major, minor, patch));
     }
     None

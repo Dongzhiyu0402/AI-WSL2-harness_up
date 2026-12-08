@@ -60,10 +60,7 @@ pub enum Frame {
     /// 无 `id` 的通知（客户端方向的 `$/cancelRequest` 走这里），不回响应。
     Notification { method: String, params: Value },
     /// 帧本身不合法。`id` 可能拿不到（JSON 都解析不出来），此时响应里 `id` 为 null。
-    Invalid {
-        id: Option<Value>,
-        err: ErrorData,
-    },
+    Invalid { id: Option<Value>, err: ErrorData },
 }
 
 /// 解析一行 NDJSON。空行返回 `None`（不算错误，直接跳过）。

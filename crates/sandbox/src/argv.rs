@@ -30,7 +30,13 @@ struct Plan<'a> {
 
 /// exec 的 argv。T0 默认：Ubuntu-24.04 布局 + `isolated` 网络。
 pub fn build_argv(bwrap: &Path, caller_uid: u32, caller_gid: u32, p: &ExecParams) -> Vec<String> {
-    build_argv_with_layout(bwrap, caller_uid, caller_gid, p, &HostLayout::ubuntu_default())
+    build_argv_with_layout(
+        bwrap,
+        caller_uid,
+        caller_gid,
+        p,
+        &HostLayout::ubuntu_default(),
+    )
 }
 
 /// exec 的 argv，布局由调用方探测后给定。

@@ -100,9 +100,7 @@ pub fn evaluate_a10(host_owner: u32, inside_id_text: &str, expected: u32) -> Uid
     };
 
     if inside_uid == 65534 && expected != 65534 {
-        return UidAssertOutcome::NotMapped {
-            inside_uid: 65534,
-        };
+        return UidAssertOutcome::NotMapped { inside_uid: 65534 };
     }
     if host_owner != expected {
         return UidAssertOutcome::OwnerMismatch {

@@ -11,6 +11,7 @@
 //!    T0 的目标是 25 ms，2 ms 抖动占 8%，不能接受。
 
 use std::io::{Error, ErrorKind, Write};
+use std::os::unix::process::CommandExt; // process_group(0)：见上文要点 1
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -108,10 +109,9 @@ pub fn run(
     // stdin 用独立线程写：若子进程不读 stdin，写在主线程里会把自己堵死。
     let stdin_writer = match stdin_bytes {
         Some(bytes) => {
-            let mut pipe = child
-                .stdin
-                .take()
-                .ok_or_else(|| SpawnError::Io(Error::new(ErrorKind::Other, "stdin pipe missing")))?;
+            let mut pipe = child.stdin.take().ok_or_else(|| {
+                SpawnError::Io(Error::new(ErrorKind::Other, "stdin pipe missing"))
+            })?;
             Some(std::thread::spawn(move || -> std::io::Result<()> {
                 pipe.write_all(&bytes)?;
                 pipe.flush()

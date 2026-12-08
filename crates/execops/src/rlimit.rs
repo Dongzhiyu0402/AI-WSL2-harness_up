@@ -42,13 +42,19 @@ mod tests {
     fn stack_limit_is_readable_and_sane() {
         let bytes = read_rlimit_stack().expect("getrlimit(RLIMIT_STACK) 在 Linux 上不应失败");
         // 正常机器要么是有限的几 MiB，要么是 RLIM_INFINITY
-        assert!(bytes > 0, "栈限制不可能是 0（真为 0 时内核连 exec 都做不了）");
+        assert!(
+            bytes > 0,
+            "栈限制不可能是 0（真为 0 时内核连 exec 都做不了）"
+        );
     }
 
     #[test]
     fn effective_value_is_never_above_cap() {
         let eff = effective_argv_total().expect("rlimit");
         assert!(eff <= proto::MAX_ARGV_TOTAL_CAP, "上限不许超过 1 MiB");
-        assert_eq!(eff, proto::clamp_argv_total(read_rlimit_stack().expect("rlimit")));
+        assert_eq!(
+            eff,
+            proto::clamp_argv_total(read_rlimit_stack().expect("rlimit"))
+        );
     }
 }

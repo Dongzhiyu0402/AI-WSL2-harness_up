@@ -47,7 +47,10 @@ pub fn exec(req: &ExecRequest<'_>) -> ErrorResult<ExecResult> {
     }
 
     let timeout_ms = req.params.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-    let max_output = req.params.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES) as usize;
+    let max_output = req
+        .params
+        .max_output_bytes
+        .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES) as usize;
 
     let argv = build_argv_full(
         &req.pinned.path,
@@ -122,7 +125,8 @@ fn map_spawn_error(e: SpawnError) -> Box<ErrorData> {
         SpawnError::ReapTimeout => ErrorData::new(ErrorCode::Timeout).message(
             "process group did not die within 5s of SIGKILL; backend cannot produce a result",
         ),
-        SpawnError::CollectorPanic => ErrorData::new(ErrorCode::Internal)
-            .message("output collector panicked (internal bug)"),
+        SpawnError::CollectorPanic => {
+            ErrorData::new(ErrorCode::Internal).message("output collector panicked (internal bug)")
+        }
     })
 }

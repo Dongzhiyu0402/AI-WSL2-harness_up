@@ -11,8 +11,10 @@ mod tests {
 
     #[test]
     fn parses_call() {
-        let f = parse_line(r#"{"jsonrpc":"2.0","id":7,"method":"hello","params":{"proto":"wslbridge/1"}}"#)
-            .expect("frame");
+        let f = parse_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"hello","params":{"proto":"wslbridge/1"}}"#,
+        )
+        .expect("frame");
         match f {
             Frame::Call { id, method, params } => {
                 assert_eq!(id, serde_json::json!(7));
@@ -60,8 +62,9 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_ignored() {
-        let f = parse_line(r#"{"jsonrpc":"2.0","id":"a","method":"exec","params":{},"x-future":1}"#)
-            .expect("frame");
+        let f =
+            parse_line(r#"{"jsonrpc":"2.0","id":"a","method":"exec","params":{},"x-future":1}"#)
+                .expect("frame");
         assert!(matches!(f, Frame::Call { .. }));
     }
 

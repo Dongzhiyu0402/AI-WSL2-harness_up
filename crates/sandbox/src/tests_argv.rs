@@ -24,7 +24,12 @@ fn bwrap() -> &'static Path {
 }
 
 fn argv_of(argv: &[&str]) -> Vec<String> {
-    build_argv(bwrap(), 1000, 1000, &params_with(argv, Some("/home/u/proj")))
+    build_argv(
+        bwrap(),
+        1000,
+        1000,
+        &params_with(argv, Some("/home/u/proj")),
+    )
 }
 
 fn has_flag(argv: &[String], flag: &str) -> bool {
@@ -128,10 +133,16 @@ fn isolation_mounts_are_absent() {
     // /usr/lib/wsl 必须被 --tmpfs 掩掉（libcuda / libd3d 会重开 GPU 与 interop 面）。
     let argv = argv_of(&["true"]);
     for (i, a) in argv.iter().enumerate() {
-        if matches!(a.as_str(), "--ro-bind" | "--bind" | "--dev-bind" | "--tmpfs") {
+        if matches!(
+            a.as_str(),
+            "--ro-bind" | "--bind" | "--dev-bind" | "--tmpfs"
+        ) {
             let next = argv.get(i + 1).map(String::as_str).unwrap_or("");
             assert!(!next.starts_with("/mnt"), "/mnt 不许挂：{next}");
-            assert_ne!(next, "/init", "/init 不许挂（interop binfmt handler 的入口）");
+            assert_ne!(
+                next, "/init",
+                "/init 不许挂（interop binfmt handler 的入口）"
+            );
             assert_ne!(next, "/dev/pts", "挂 pts 等于给终端注入开后门");
         }
     }
@@ -168,7 +179,10 @@ fn separator_is_unique_and_argv_is_verbatim() {
     // 不许 join(" ") 后交给 shell（门禁 E02）：数组直传，一个字节都不许被解释
     let argv = argv_of(&["echo", "a b", "$(id)", "*"]);
     assert_eq!(argv.iter().filter(|a| a.as_str() == "--").count(), 1);
-    assert_eq!(tail_after_separator(&argv), vec!["echo", "a b", "$(id)", "*"]);
+    assert_eq!(
+        tail_after_separator(&argv),
+        vec!["echo", "a b", "$(id)", "*"]
+    );
 }
 
 #[test]
