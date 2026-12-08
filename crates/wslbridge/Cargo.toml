@@ -15,3 +15,18 @@ proto.workspace = true
 sandbox.workspace = true
 execops.workspace = true
 serde_json.workspace = true
+libc.workspace = true
+
+[features]
+# 反作弊构建（04 §4.7 / D08 的唯一例外）。
+#
+# 作用：让安全断言不是"永远绿"。开着它构建出来的二进制跳过 F1/F2/A10 判定，
+# 于是 S01/S02/S03 那批用例应当变红——**证明它们真的会红**。
+#
+# 三道锁：
+# - L1 命名不可爱：`_danger_` 前缀，且 `--version` 会把它打出来。
+# - L2 release 拒绝编译：feature 转发到 `sandbox`，那边的 `build.rs` 在
+#   `release + 该 feature` 同时成立时 `panic!`。锁放在 feature 的**定义处**，
+#   转发这一次就够了，不需要两个 crate 各写一份。
+# - L3 产物级门禁：CI 里 release 二进制的 `--version` 不许含 `_danger_`。
+_danger_unsafe_no_sandbox = ["sandbox/_danger_unsafe_no_sandbox"]

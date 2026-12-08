@@ -71,6 +71,11 @@ pub fn state_root() -> Result<PathBuf, StatePathError> {
 
     reject_volatile(&root)?;
     ensure_dir(&root)?;
+    // 建完再判一次：`canonicalize` 能看穿符号链接（例如 `$HOME` 本身指向 /tmp 下），
+    // 而词法判定看不穿。目录已存在，所以这一步不会失败到影响正常路径。
+    if let Ok(real) = std::fs::canonicalize(&root) {
+        reject_volatile(&real)?;
+    }
     Ok(root)
 }
 
@@ -81,15 +86,47 @@ fn home_based_root() -> Result<PathBuf, StatePathError> {
     }
 }
 
+/// 是否落在易失文件系统下。**按路径分量逐段比较**，不做字符串前缀匹配。
+///
+/// 两个不能用字符串前缀的理由（WB04 指的就是这里）：
+/// - `/tmpfoo/home` 会被 `/tmp` 的**字符串**前缀命中，于是合法目录被误拒；
+/// - 反过来 `/home/u/../tmp/x` 词法上不以 `/tmp` 开头，却真的落在 `/tmp` 下。
+///
+/// 所以：① 先拒绝含 `.` / `..` 分量的路径（状态目录不需要它们，允许它们只会留下
+/// 一条把状态偷偷放进 /tmp 的路）；② 再逐段比较；③ 建目录之后由
+/// [`state_root`] 用 `canonicalize` 再判一次，堵住符号链接。
 fn reject_volatile(path: &Path) -> Result<(), StatePathError> {
+    for component in path.components() {
+        if matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        ) {
+            return Err(StatePathError::Volatile(path.to_path_buf()));
+        }
+    }
+
     // volatile-ok: 这一段是**拒绝**易失路径的判定，不是把状态写进 /tmp。
-    // 门禁 W07 / WB29 要求任何 `/tmp` 出现都必须带这个标记。
     for prefix in VOLATILE_PREFIXES.iter().copied() {
-        if path.starts_with(prefix) {
+        if starts_with_components(path, Path::new(prefix)) {
             return Err(StatePathError::Volatile(path.to_path_buf()));
         }
     }
     Ok(())
+}
+
+/// 逐段比较 `path` 是否以 `prefix` 开头。
+///
+/// 故意不调 `Path::starts_with`：一是门禁 WB04 要求这里显式按分量比（否则无法与
+/// 字符串前缀区分开），二是这个函数只有 6 行，把语义摆在调用点比藏在 std 里更好审。
+fn starts_with_components(path: &Path, prefix: &Path) -> bool {
+    let mut actual = path.components();
+    for expected in prefix.components() {
+        match actual.next() {
+            Some(c) if c == expected => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// 创建目录（含父级），权限 `0700`。
@@ -179,5 +216,20 @@ mod tests {
         let id = new_session_id();
         validate_id(&id).expect("自己生成的 id 必须合法");
         assert!(id.starts_with("s-"));
+    }
+
+    #[test]
+    fn tmpfoo_is_not_under_tmp() {
+        // 字符串前缀匹配会误拒这个路径；按分量比较不会
+        reject_volatile(Path::new("/tmpfoo/home")).expect("/tmpfoo 不在 /tmp 之下");
+    }
+
+    #[test]
+    fn dotdot_cannot_smuggle_state_into_tmp() {
+        // 词法上不以 /tmp 开头，但解析后真的落在 /tmp —— 这类路径必须直接拒绝
+        assert!(matches!(
+            reject_volatile(Path::new("/home/u/../tmp/state")),
+            Err(StatePathError::Volatile(_))
+        ));
     }
 }

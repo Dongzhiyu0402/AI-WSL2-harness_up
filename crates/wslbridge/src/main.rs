@@ -1,13 +1,92 @@
-//! `wslbridge` 二进制入口。
+//! `wslbridge` 入口：只装配，不写逻辑（08 §4：`main.rs` ≤120 行）。
 //!
-//! **当前是空壳**：只为让 `cargo build -p wslbridge` 有一个能过的起点。
-//! 下一步才写 fd 劫持（dup(1) → proto_fd，fd1 → fd2）、NDJSON 循环、
-//! `hello` / `exec` 与 `--bench-t0`。
+//! 四种运行形态：
+//! - `--stdio`（默认）：协议流独占 fd 1，日志走 fd 2，NDJSON 服务。
+//! - `--bench-t0`：T0 闸门，同进程连发 N 次 exec，输出一行 JSON。
+//! - `--version` / `--help`：纯文本，走 stdout。
 //!
-//! 注意：这行 `println!` 是**临时**的，正是 `fd.rs` 要消掉的东西——
-//! 协议流独占 fd 1（08 §X6 / 04 §1.4），日志必须走 fd 2。空壳阶段还没有 fd 劫持，
-//! 所以这里先用 stdout 打一行版本，下一步随 `fd.rs` 一起删掉。
+//! 启动顺序很关键：**先 `claim_protocol_fd()` 再 `bootstrap()`**。反过来的话，启动期
+//! 的任何一行日志都可能落进协议流（那时 fd 1 还没让给 fd 2）。
 
-fn main() {
-    println!("wslbridge {}", env!("CARGO_PKG_VERSION"));
+mod app;
+mod bench;
+mod cli;
+mod fd;
+mod logging;
+mod ops_exec;
+mod ops_hello;
+mod rpc;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use cli::Args;
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match cli::parse_args(&argv) {
+        Ok(Args::Version) => print_version(),
+        Ok(Args::Help) => write_stdout(cli::USAGE),
+        Ok(Args::Stdio { bwrap }) => run_stdio(bwrap),
+        Ok(Args::BenchT0 { n, warmup, bwrap }) => run_bench(n, warmup, bwrap),
+        Err(msg) => {
+            logging::line("usage_error", &msg);
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_stdio(bwrap: Option<PathBuf>) -> ExitCode {
+    let mut out = match fd::claim_protocol_fd() {
+        Ok(f) => f,
+        Err(e) => {
+            logging::line(
+                "fatal",
+                &format!("cannot isolate stdout, refusing to serve: {e}"),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let app = app::bootstrap(bwrap);
+    match rpc::serve(&app, &mut out) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            logging::line("fatal", &format!("serve failed: {e}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_bench(n: usize, warmup: usize, bwrap: Option<PathBuf>) -> ExitCode {
+    let app = app::bootstrap(bwrap);
+    match bench::run(&app, n, warmup) {
+        Ok(text) => write_stdout(&format!("{text}\n")),
+        Err(msg) => {
+            logging::line("bench_failed", &msg);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_version() -> ExitCode {
+    let mut text = format!("wslbridge {}\n", env!("CARGO_PKG_VERSION"));
+    // L1（04 §4.7）：反作弊 feature 开启时必须在 --version 里被看见，否则它存在也无人知晓。
+    // release 构建根本编不过，见 `crates/sandbox/build.rs`。
+    if cfg!(feature = "_danger_unsafe_no_sandbox") {
+        text.push_str("_danger_unsafe_no_sandbox\n");
+    }
+    write_stdout(&text)
+}
+
+fn write_stdout(text: &str) -> ExitCode {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            logging::line("stdout_write_failed", &e.to_string());
+            ExitCode::FAILURE
+        }
+    }
 }

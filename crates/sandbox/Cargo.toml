@@ -15,3 +15,8 @@ proto.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[features]
+# 反作弊构建（04 §4.7）。三道锁见 `build.rs` 与 `wslbridge` 的 `--version`。
+# 声明在这里是因为 D08 的例外属于"沙箱能力"，不是二进制的事。
+_danger_unsafe_no_sandbox = []
