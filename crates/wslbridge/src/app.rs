@@ -22,8 +22,6 @@ use crate::logging;
 /// 沙箱可用时的一切前置物。拿到它意味着 F1/F2/A10 全过。
 pub struct Ready {
     pub bwrap: PinnedBwrap,
-    /// 会话 scratch（spill 与探针的中转目录，落在 `$XDG_STATE_HOME/wslbridge`）。
-    pub scratch: PathBuf,
     /// `full` —— T0 只覆盖 F1/F2/A10；A1–A9 未实现，见 [`bring_up_sandbox`] 的说明。
     pub level: &'static str,
     pub assertions: Assertions,
@@ -118,7 +116,6 @@ fn bring_up_sandbox(
 
     Ok(Ready {
         bwrap,
-        scratch,
         level: "full",
         assertions: Assertions {
             probe_ok: true,
