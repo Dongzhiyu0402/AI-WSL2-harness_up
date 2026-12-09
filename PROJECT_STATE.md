@@ -29,8 +29,13 @@
 
 | 谁 | 做什么 | 状态 |
 |---|---|---|
-| 严过关（测试） | T0 裁决（`PASS`/`PASS_WITH_CONDITIONS`/`FAIL`）+ 归档证据 | 已派，待回 |
-| 贝洛奇（后端） | M1-T1a/T1b：`route.resolve`、`fs.read`、`fs.list`（**只读**，不碰写） | 已派，待回 |
+| 严过关（测试） | T0 裁决 + 归档证据 | 已派，待回 |
+| 贝洛奇（后端） | M1-T1a/T1b：`path.rs`（`O_NOFOLLOW`/`openat2`）、`allow.rs`、`open.rs`、`route.resolve`、`fs.read`、`fs.list` | **已落盘，待用户跑测试确认 183 绿** |
+
+**T1a/T1b 的实测缺口（已修，留痕）**
+- 扩展长度前缀 `\\?\UNC\` 被我误当"剥头"处理，实际要"还头"→ 已改 `normalize_extended_prefix`（`Cow` 版）
+- 前缀大小写敏感是后端的真缺口：`\\?\unc\` 会报出误导性的 `relative_without_cwd` → 已改 `eq_ignore_ascii_case`
+- 补两条交叉用例：短输入不 panic、裸 `\\?\` 回落 cwd
 
 ## 已知限制（不修就不能对外说"能用"）
 
