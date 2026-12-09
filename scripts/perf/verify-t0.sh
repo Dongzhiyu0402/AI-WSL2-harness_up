@@ -53,6 +53,25 @@ printf '%s\n' "$C1"
 C2="$(send '{"jsonrpc":"2.0","id":5,"method":"exec","params":{"argv":["definitely-not-a-command"]}}')"
 printf '%s\n' "$C2"
 
+line "E bwrap 来源：第②级私有副本到底是什么"
+
+# 为什么要这一段：bench 报 bwrap_path=/usr/bin/bwrap 但 resolved_by=distro-default。
+# 若 /usr/lib/wslbridge/bwrap 是指向 /usr/bin/bwrap 的符号链接，则「先选级别、后 realpath」
+# 会让两个字段各自对、合起来读像自相矛盾；若它是独立副本或硬链接，则是实现问题。
+# 这三种情况只能靠 inode / link count / readlink 区分，UNC 读不出来。
+echo "-- ls -l --"
+ls -l /usr/lib/wslbridge/ 2>&1
+ls -l /usr/bin/bwrap 2>&1
+echo "-- readlink -f --"
+readlink -f /usr/lib/wslbridge/bwrap 2>&1 || echo "(不存在)"
+echo "-- inode / 硬链接数 --"
+stat -c '%i %h %s %n' /usr/lib/wslbridge/bwrap /usr/bin/bwrap 2>&1
+echo
+echo "判读："
+echo "  符号链接（ls 里有 ->）      → 定义问题 A：标签名与实际级别不符"
+echo "  同 inode 且 h>=2（硬链接）  → 第②级只是同一份文件，仍属 A"
+echo "  不同 inode 的独立副本        → 实现问题 B：选了第②级却报了 /usr/bin 的路径"
+
 line "D 判定汇总"
 verdict() { printf '  %-34s %s\n' "$1" "$2"; }
 
