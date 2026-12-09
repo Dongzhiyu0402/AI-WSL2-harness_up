@@ -146,12 +146,9 @@ pub(crate) fn list_dir(dir_path: &Path, p: &FsListParams) -> Result<FsListResult
         visible += 1;
         cand.push((name, item.path()));
 
-        // **先排序再裁**：按 readdir 顺序裁会让"截断出哪几个"取决于文件系统，
-        // 同一目录两次调用可能给出不同子集，而调用方只看到 truncated:true。
-        // 内存上界 2×上限：超过就排一次、裁回上限，避免大目录把名字全囤在内存里。
-        // 不变式：`cand` 始终是「见过的可见项里、按 name 最小的至多 max_entries 个」，
-        // 故循环结束时恰是最小的 N 个。改成"满了就 break"会让截断子集重新取决于 readdir
-        // 顺序（同目录两次调用可能不同，而调用方只看到 truncated:true）。
+        // 先排序再裁：按 readdir 顺序裁会让"截断出哪几个"取决于文件系统，
+        // 而同目录两次调用可能给出不同子集（调用方只看到 truncated:true）。
+        // 不变式：`cand` 始终是「见过的可见项里、按 name 最小的至多 max_entries 个」。
         if cand.len() > p.max_entries.saturating_mul(2).max(1) {
             cand.sort_by(|a, b| a.0.cmp(&b.0));
             cand.truncate(p.max_entries);
