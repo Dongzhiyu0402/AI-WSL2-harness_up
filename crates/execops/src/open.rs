@@ -33,6 +33,10 @@ struct OpenHow {
 }
 
 /// 打开成功的结果。
+///
+/// `Debug` 不是装饰：测试用 `Result::expect_err` 断言失败路径，而它要求 `Ok` 的类型实现 `Debug`。
+/// 顺带也让上层日志能打印"打开了哪个文件"，不必再自己拼字符串。
+#[derive(Debug)]
 pub struct OpenedRead {
     pub file: File,
     /// 实际打开的路径（与输入相同；保留字段是为了日志与错误归因）。

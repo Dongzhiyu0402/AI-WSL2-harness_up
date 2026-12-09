@@ -132,6 +132,7 @@ dependencies = [
  "libc",
  "proto",
  "sandbox",
+ "serde",
  "serde_json",
 ]
 
