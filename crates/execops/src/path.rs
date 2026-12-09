@@ -10,6 +10,7 @@
 //! 4. **词法归一化挡不住符号链接**：判完必须过 [`crate::open::open_ro`] 的物理校验。
 //!    只做词法就返回"可以读"，是本文件最容易犯的错。
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use proto::{ErrorCode, ErrorData, Reason};
@@ -100,18 +101,11 @@ pub fn classify(
         return Err(bad_path(Reason::NulByte, "path contains NUL byte"));
     }
 
-    // 扩展长度前缀的两种形态必须**分开**处理（判定表 #4/#5）：
-    //   `\\?\UNC\host\share` → `\\host\share`  ← 要**还原** UNC 头，否则 unc_parts 认不出来，
-    //                                            会一路掉进"相对路径"分支（实测就红在这）
-    //   `\\?\C:\proj`        → `C:\proj`       ← 直接剥即可
-    let rebuilt: String;
-    let src: &str = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        rebuilt = format!(r"\\{rest}");
-        &rebuilt
-    } else {
-        raw
-    };
-    let stripped = strip_extended_prefix(src);
+    // 扩展长度前缀：两种形态语义**相反**，所以是[`normalize_extended_prefix`]的两个分支，
+    // 不是一个函数里的两行。合成一个函数就会像上一版那样把 `\\?\UNC\host` 剥成
+    // `host`（UNC 头丢了），然后一路掉进"相对路径"分支报 `relative_without_cwd`。
+    let src = normalize_extended_prefix(raw);
+    let stripped: &str = &src;
 
     if stripped.is_empty() {
         // 04 §5.1 #11：空串视为 cwd；cwd 也空 → 拒绝
@@ -223,14 +217,29 @@ fn finish_distro(abs: &str, allow: &AllowList) -> ErrorResult<Route> {
 
 /// 剥 `\\?\`（判定表 #5，扩展长度的盘符形态）。
 ///
-/// **只处理盘符形态**。`\\?\UNC\…` 由调用方先还原成 `\\…`（见 `classify_from`），
-/// 因为那里要做的是"还回 UNC 头"，不是"剥掉前缀"——两者语义不同，写在一个函数里就会
-/// 出现"剥完反而不像 UNC 了"的错。
-fn strip_extended_prefix(p: &str) -> &str {
-    if let Some(rest) = p.strip_prefix(r"\\?\") {
-        return rest;
+/// 扩展长度前缀（判定表 #4/#5）：两形态动作**相反**，必须分开写——
+/// `\\?\UNC\host\share` → `\\host\share`（**还头**：不补回 `\\`，`unc_parts` 就认不出，
+/// 会一路掉进"相对路径"分支）；`\\?\C:\proj` → `C:\proj`（**剥头**）。
+///
+/// 前缀大小写不敏感；用 `eq_ignore_ascii_case` 而非 `to_lowercase()`（后者复制整串，热路径）。
+/// 返回 `Cow` 让"可能分配"出现在类型上：只有还头那支分配，其余零成本借用。
+fn normalize_extended_prefix(raw: &str) -> Cow<'_, str> {
+    const EXT_UNC: &str = r"\\?\UNC\";
+    const EXT_PLAIN: &str = r"\\?\";
+
+    if prefix_matches(raw, EXT_UNC) {
+        return Cow::Owned(format!(r"\\{}", &raw[EXT_UNC.len()..]));
     }
-    p
+    if prefix_matches(raw, EXT_PLAIN) {
+        return Cow::Borrowed(&raw[EXT_PLAIN.len()..]);
+    }
+    Cow::Borrowed(raw)
+}
+
+/// ASCII 大小写不敏感的前缀匹配（不复制字符串）。
+fn prefix_matches(raw: &str, prefix: &str) -> bool {
+    raw.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// `\\host\share\rest` → `(host, share, rest)`。不是 UNC 形态返回 `None`。

@@ -80,11 +80,27 @@ fn unc_non_wsl_host_is_unsupported() {
 
 #[test]
 fn extended_prefixes_are_stripped() {
-    // #4 / #5
+    // #4 / #5（大写形态，保留这条是为了证明"大写仍过"——只测小写会让人以为只支持小写）
     let a = classify_from(r"\\?\UNC\wsl.localhost\Ubuntu-24.04\home\u\a", None).expect("strip unc");
     assert_eq!(a.plane, Plane::Distro);
+    assert_eq!(a.distro_path, Some(PathBuf::from("/home/u/a")));
     let b = classify_from(r"\\?\C:\proj", None).expect("strip drive");
     assert_eq!(b.plane, Plane::Win32);
+}
+
+#[test]
+fn extended_unc_prefix_is_case_insensitive() {
+    // Windows 的 `\\?\` 与 `UNC\` 都大小写无关。大小写敏感的实现会把它剥成
+    // `unc\wsl.localhost\…`，然后掉进相对路径分支报 relative_without_cwd ——
+    // 一个看起来合理、实际完全指错方向的错误。
+    let r = classify_from(r"\\?\unc\wsl.localhost\Ubuntu-24.04\home\u\a", None)
+        .expect("小写扩展 UNC 必须认");
+    assert_eq!(r.plane, Plane::Distro);
+    assert_eq!(r.distro_path, Some(PathBuf::from("/home/u/a")));
+
+    // 盘符形态同样大小写无关（`\\?\c:\x`）
+    let d = classify_from(r"\\?\c:\proj", None).expect("小写盘符");
+    assert_eq!(d.plane, Plane::Win32);
 }
 
 #[test]
