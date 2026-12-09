@@ -125,9 +125,11 @@ pub fn list(app: &App, params: &Value) -> Result<Value, Box<ErrorData>> {
 /// 抽成独立函数有两个原因：① 让"截断标记"这类纯逻辑能被单测直接覆盖；
 /// ② 提醒读者**安全判定不在这个函数里**——它只负责枚举，谁调用它谁负责先校验。
 pub(crate) fn list_dir(dir_path: &Path, p: &FsListParams) -> Result<FsListResult, Box<ErrorData>> {
-    let mut entries: Vec<FsEntry> = Vec::new();
+    // 只收集 (name, path)，**不 stat**：截断的取舍只看名字，所以 stat 可以推迟到
+    // 最终留下的那 N 个身上——大目录下 syscall 从「条目数」降到「上限数」。
+    let mut cand: Vec<(String, PathBuf)> = Vec::new();
     let mut scanned: u64 = 0;
-    let mut truncated = false;
+    let mut visible: u64 = 0;
 
     let dir = std::fs::read_dir(dir_path)
         .map_err(|e| io_error(format!("cannot list {}: {e}", dir_path.display())))?;
@@ -139,14 +141,26 @@ pub(crate) fn list_dir(dir_path: &Path, p: &FsListParams) -> Result<FsListResult
 
         let name = item.file_name().to_string_lossy().into_owned();
         if !p.include_hidden && name.starts_with('.') {
-            continue;
+            continue; // 滤掉 ≠ 截断（04 §2.5）：隐藏项不计入 visible
         }
-        if entries.len() >= p.max_entries {
-            truncated = true;
-            break;
-        }
+        visible += 1;
+        cand.push((name, item.path()));
 
-        let full = item.path();
+        // **先排序再裁**：按 readdir 顺序裁会让"截断出哪几个"取决于文件系统，
+        // 同一目录两次调用可能给出不同子集，而调用方只看到 truncated:true。
+        // 内存上界 2×上限：超过就排一次、裁回上限，避免大目录把名字全囤在内存里。
+        if cand.len() > p.max_entries.saturating_mul(2).max(1) {
+            cand.sort_by(|a, b| a.0.cmp(&b.0));
+            cand.truncate(p.max_entries);
+        }
+    }
+
+    cand.sort_by(|a, b| a.0.cmp(&b.0));
+    let truncated = visible > p.max_entries as u64;
+    cand.truncate(p.max_entries);
+
+    let mut entries: Vec<FsEntry> = Vec::with_capacity(cand.len());
+    for (name, full) in cand {
         // symlink_metadata：**不跟随**（跟随会绕过 allowlist 检查，04 §2.5）
         let meta = std::fs::symlink_metadata(&full)
             .map_err(|e| io_error(format!("cannot stat {}: {e}", full.display())))?;
@@ -178,8 +192,6 @@ pub(crate) fn list_dir(dir_path: &Path, p: &FsListParams) -> Result<FsListResult
             link_target,
         });
     }
-
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(FsListResult {
         entries,
