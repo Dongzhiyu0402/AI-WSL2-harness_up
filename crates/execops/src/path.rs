@@ -100,7 +100,18 @@ pub fn classify(
         return Err(bad_path(Reason::NulByte, "path contains NUL byte"));
     }
 
-    let stripped = strip_extended_prefix(raw);
+    // 扩展长度前缀的两种形态必须**分开**处理（判定表 #4/#5）：
+    //   `\\?\UNC\host\share` → `\\host\share`  ← 要**还原** UNC 头，否则 unc_parts 认不出来，
+    //                                            会一路掉进"相对路径"分支（实测就红在这）
+    //   `\\?\C:\proj`        → `C:\proj`       ← 直接剥即可
+    let rebuilt: String;
+    let src: &str = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        rebuilt = format!(r"\\{rest}");
+        &rebuilt
+    } else {
+        raw
+    };
+    let stripped = strip_extended_prefix(src);
 
     if stripped.is_empty() {
         // 04 §5.1 #11：空串视为 cwd；cwd 也空 → 拒绝
@@ -210,11 +221,12 @@ fn finish_distro(abs: &str, allow: &AllowList) -> ErrorResult<Route> {
     })
 }
 
-/// 剥 `\\?\UNC\` 与 `\\?\`（判定表 #4/#5）。
+/// 剥 `\\?\`（判定表 #5，扩展长度的盘符形态）。
+///
+/// **只处理盘符形态**。`\\?\UNC\…` 由调用方先还原成 `\\…`（见 `classify_from`），
+/// 因为那里要做的是"还回 UNC 头"，不是"剥掉前缀"——两者语义不同，写在一个函数里就会
+/// 出现"剥完反而不像 UNC 了"的错。
 fn strip_extended_prefix(p: &str) -> &str {
-    if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
-        return rest;
-    }
     if let Some(rest) = p.strip_prefix(r"\\?\") {
         return rest;
     }
