@@ -111,6 +111,31 @@ fn tilde_expands_to_home() {
 }
 
 #[test]
+fn prefix_shorter_than_expected_does_not_panic() {
+    // 这条锁住的**不是当前行为，是将来某次"优化"**：把 `raw.get(..len)` 改成
+    // `&raw[..len]` 在 review 里看起来更直接，但它在短输入上是 panic。
+    // 而路径来自调用方——能被打崩的判定函数等于一个远程 DoS。
+    for raw in [r"\\", r"\\?\", r"\\?\UN", r"\\?\UNC"] {
+        let result = classify_from(raw, None);
+        assert!(result.is_err(), "{raw:?} 不该被当成合法 distro 路径");
+    }
+}
+
+#[test]
+fn bare_extended_prefix_falls_back_to_cwd() {
+    // `\\?\` 剥完是空串 → 走 #11「空串视为 cwd」。这是 #5 与 #11 的**交叉点**，
+    // 交叉点正是最容易没人测的地方。
+    let r = classify_from(r"\\?\", Some("/home/u/proj")).expect("空串必须回落到 cwd");
+    assert_eq!(r.plane, Plane::Distro);
+    assert_eq!(r.distro_path, Some(PathBuf::from("/home/u/proj")));
+
+    // cwd 也缺时两条规则叠加 → 必须是 BAD_PATH/empty，不许"猜一个路径"
+    let e = classify_from(r"\\?\", None).expect_err("无 cwd 就该拒绝");
+    assert_eq!(e.err, "BAD_PATH");
+    assert_eq!(e.reason, Some(Reason::Empty));
+}
+
+#[test]
 fn relative_without_cwd_is_denied() {
     // #10
     let err = classify_from("src/b.rs", None).expect_err("relative");

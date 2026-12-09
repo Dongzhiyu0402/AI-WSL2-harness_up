@@ -215,8 +215,6 @@ fn finish_distro(abs: &str, allow: &AllowList) -> ErrorResult<Route> {
     })
 }
 
-/// 剥 `\\?\`（判定表 #5，扩展长度的盘符形态）。
-///
 /// 扩展长度前缀（判定表 #4/#5）：两形态动作**相反**，必须分开写——
 /// `\\?\UNC\host\share` → `\\host\share`（**还头**：不补回 `\\`，`unc_parts` 就认不出，
 /// 会一路掉进"相对路径"分支）；`\\?\C:\proj` → `C:\proj`（**剥头**）。
