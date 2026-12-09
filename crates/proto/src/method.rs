@@ -64,9 +64,27 @@ impl Method {
         Method::ALL.iter().copied().find(|m| m.as_str() == raw)
     }
 
-    /// M1-T0 阶段是否已实现。未实现的一律按未知处理（回 `METHOD_NOT_FOUND`）。
-    pub fn implemented_in_t0(self) -> bool {
-        matches!(self, Method::Hello | Method::Exec)
+    /// 本构建**真的实现**了哪些 method。
+    ///
+    /// M1-T1 段：`hello` / `exec` / `route.resolve` / `fs.read` / `fs.list`。
+    /// `fs.write` 与 `session.*` 仍未实现——未实现的一律按未知处理（回 `METHOD_NOT_FOUND`），
+    /// **不许假成功**。
+    pub fn implemented(self) -> bool {
+        matches!(
+            self,
+            Method::Hello | Method::Exec | Method::RouteResolve | Method::FsRead | Method::FsList
+        )
+    }
+
+    /// 是否是**业务 op**（04 §2.1 把 `hello` 与 `session.*` 归为生命周期）。
+    ///
+    /// `hello.capabilities` 只列业务 op：把 `hello` 也列进去会让"能力清单"与
+    /// "能调的业务接口"变成两个概念，适配器据此做分流时会多一次特判。
+    pub fn is_business_op(self) -> bool {
+        matches!(
+            self,
+            Method::Exec | Method::RouteResolve | Method::FsRead | Method::FsWrite | Method::FsList
+        )
     }
 }
 
@@ -79,9 +97,9 @@ impl Method {
 pub fn method_not_found(raw: &str) -> ErrorData {
     let base = ErrorData::new(ErrorCode::MethodNotFound).field(raw);
     match Method::parse(raw) {
-        Some(m) if !m.implemented_in_t0() => base
+        Some(m) if !m.implemented() => base
             .reason(Reason::NotImplementedInT0)
-            .message(format!("method `{}` is not implemented in M1-T0", raw)),
+            .message(format!("method `{}` is not implemented yet", raw)),
         _ => base.message(format!("unknown method `{}`", raw)),
     }
 }
@@ -113,11 +131,48 @@ mod tests {
     }
 
     #[test]
-    fn only_hello_and_exec_are_implemented_in_t0() {
+    fn capabilities_list_covers_every_implemented_business_op() {
+        // 这条断言的作用：`hello.capabilities` 从这两个谓词算出来，
+        // 所以"实现了但没登记"与"登记了但没实现"都在这里被钉死。
+        let listed: Vec<&str> = Method::ALL
+            .iter()
+            .copied()
+            .filter(|m| m.is_business_op() && m.implemented())
+            .map(|m| m.as_str())
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["exec", "route.resolve", "fs.read", "fs.list"],
+            "hello.capabilities 必须正好是这四个"
+        );
+        // fs.write 是业务 op 但还没实现 → 不许出现在能力清单里
+        assert!(Method::FsWrite.is_business_op() && !Method::FsWrite.implemented());
+    }
+
+    #[test]
+    fn hello_is_not_a_business_op() {
+        assert!(!Method::Hello.is_business_op());
+        assert!(!Method::SessionOpen.is_business_op());
+    }
+
+    #[test]
+    fn implemented_set_matches_the_shipped_ops() {
+        // 这段改动的意义：`hello.capabilities` 必须与这里一致，否则适配器会以为
+        // 某个 op 能用（多登记）或不能用（少登记）。
         for m in Method::ALL.iter().copied() {
-            let expected = matches!(m, Method::Hello | Method::Exec);
-            assert_eq!(m.implemented_in_t0(), expected, "{}", m.as_str());
+            let expected = matches!(
+                m,
+                Method::Hello
+                    | Method::Exec
+                    | Method::RouteResolve
+                    | Method::FsRead
+                    | Method::FsList
+            );
+            assert_eq!(m.implemented(), expected, "{}", m.as_str());
         }
+        // 明确写死这两个"仍未实现"，避免哪天顺手加上
+        assert!(!Method::FsWrite.implemented(), "fs.write 不在本段范围");
+        assert!(!Method::SessionOpen.implemented(), "session.* 仍未实现");
     }
 
     #[test]

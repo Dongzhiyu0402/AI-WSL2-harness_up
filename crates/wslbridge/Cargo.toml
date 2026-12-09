@@ -15,6 +15,9 @@ proto.workspace = true
 sandbox.workspace = true
 execops.workspace = true
 serde_json.workspace = true
+# serde 本身也要声明：ops_fs::serialize 的泛型约束写的是 `T: serde::Serialize`，
+# Rust 2018+ 不允许使用未在 manifest 里声明的 crate 路径（即使 serde_json 依赖它）。
+serde.workspace = true
 libc.workspace = true
 
 [features]

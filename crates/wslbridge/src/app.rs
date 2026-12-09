@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
+use execops::path::AllowList;
 use execops::PinnedBwrap;
 use proto::ops::hello::AssertionResult;
 use proto::{
@@ -33,6 +34,10 @@ pub struct App {
     pub limits: LimitsInfo,
     pub distro: DistroInfo,
     pub net: NetMode,
+    /// fs.* 的唯一防线（04 §5.2）：`fs` 不走 bwrap，allowlist 错了就是越权读文件。
+    pub allow: AllowList,
+    /// 本后端绑定的发行版名，用于 `\\wsl.localhost\<distro>\…` 的比对。
+    pub bound_distro: String,
     /// `Ok` = 沙箱可用；`Err` = 所有 `exec` 都返回它，一次都不 spawn（D08 fail-closed）。
     pub readiness: Result<Ready, Box<ErrorData>>,
 }
@@ -44,6 +49,8 @@ pub fn bootstrap(bwrap_arg: Option<PathBuf>) -> App {
     let layout = probe_layout();
     let distro = probe_distro();
     let limits = LimitsInfo::with_argv_total(argv_total_cap());
+    let allow = build_allowlist();
+    let bound_distro = bound_distro_name(&distro.name);
 
     let readiness = bring_up_sandbox(bwrap_arg.as_deref(), caller, &layout);
 
@@ -54,7 +61,38 @@ pub fn bootstrap(bwrap_arg: Option<PathBuf>) -> App {
         distro,
         // T0 没有 session.open，网络按默认值（04 §4.2）
         net: NetMode::Isolated,
+        allow,
+        bound_distro,
         readiness,
+    }
+}
+
+/// D12 案 A 的默认 allowlist：`roots=[$HOME]` + 8 条 deny。
+///
+/// `HOME` 缺失时给**空 roots**（而非 `/`）：所有 `fs.*` 都会 `PATH_NOT_ALLOWED`。
+/// 这是 fail-closed 的方向——宁可全拒，也不许因为环境异常把整盘放出去。
+fn build_allowlist() -> AllowList {
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => AllowList::default_from_home(Path::new(&home)),
+        _ => {
+            logging::line(
+                "no_home",
+                "HOME is not set; allowlist is empty, every fs.* call will be denied",
+            );
+            AllowList::new(
+                PathBuf::from("/"),
+                Vec::new(),
+                Vec::new(),
+            )
+        }
+    }
+}
+
+/// WSL 的发行版名（`\\wsl.localhost\<name>\…` 与它比）。环境没给就退回 os-release 的 NAME。
+fn bound_distro_name(fallback: &str) -> String {
+    match std::env::var("WSL_DISTRO_NAME") {
+        Ok(v) if !v.is_empty() => v,
+        _ => fallback.to_string(),
     }
 }
 

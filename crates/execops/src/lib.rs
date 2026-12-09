@@ -28,10 +28,13 @@ use proto::ErrorData;
 /// `Option<String>` 收成一个 boxed 子结构），而不是这一层。
 pub type ErrorResult<T> = Result<T, Box<ErrorData>>;
 
+pub mod allow;
 pub mod b64;
 pub mod bwrap;
 pub mod collect;
 pub mod exec;
+pub mod open;
+pub mod path;
 pub mod rlimit;
 pub mod selfcheck;
 pub mod signal;
@@ -45,6 +48,8 @@ pub use bwrap::{
 };
 pub use collect::Collected;
 pub use exec::{exec, ExecRequest};
+pub use open::{open_ro, verify_no_symlink_chain, OpenedRead};
+pub use path::{classify, lex_normalize, starts_with_components, AllowList, Plane, Route};
 pub use rlimit::{effective_argv_total, read_rlimit_stack};
 pub use selfcheck::f2_hard_switch;
 pub use spawn::{

@@ -17,8 +17,7 @@ use proto::envelope::{self, Frame};
 use proto::{ErrorCode, ErrorData, Method, Reason};
 
 use crate::app::App;
-use crate::ops_exec;
-use crate::ops_hello;
+use crate::{ops_exec, ops_fs, ops_hello, ops_route};
 
 /// 一次读帧的结果。`TooLarge` 是**独立的一种**，不是错误：
 /// 它要回一个 `PAYLOAD_TOO_LARGE` 然后继续服务。
@@ -99,10 +98,13 @@ fn handle_line(app: &App, line: &str) -> (Option<String>, bool) {
 
 /// 方法分发。**未实现的 op 一律 `METHOD_NOT_FOUND`，不许假成功**（WB14）。
 fn dispatch(app: &App, method: &str, params: &Value) -> Result<Value, Box<ErrorData>> {
-    match Method::parse(method).filter(|m| m.implemented_in_t0()) {
+    match Method::parse(method).filter(|m| m.implemented()) {
         Some(Method::Hello) => ops_hello::handle(app, params),
         Some(Method::Exec) => ops_exec::handle(app, params),
-        // 不存在的 method 与「T0 未实现」都走这条，`method_not_found` 内部用
+        Some(Method::RouteResolve) => ops_route::handle(app, params),
+        Some(Method::FsRead) => ops_fs::read(app, params),
+        Some(Method::FsList) => ops_fs::list(app, params),
+        // 不存在的 method 与「还没实现」都走这条，`method_not_found` 内部用
         // `reason` 区分两者，并把收到的原字符串放进 `detail.field`。
         _ => Err(Box::new(proto::method_not_found(method))),
     }

@@ -14,8 +14,13 @@ mod cli;
 mod fd;
 mod logging;
 mod ops_exec;
+mod ops_fs;
 mod ops_hello;
+mod ops_route;
 mod rpc;
+
+#[cfg(test)]
+mod tests_fs;
 
 use std::io::Write;
 use std::path::PathBuf;

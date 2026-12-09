@@ -37,6 +37,15 @@ pub fn handle(app: &App, params: &Value) -> Result<Value, Box<ErrorData>> {
 
     let result = HelloResult {
         proto: PROTO_VERSION.to_string(),
+        // **能力清单从分发表算出来**，不手写第二份：手写必然与 `rpc::dispatch`
+        // 漂移，而漂移的两个方向都危险——多登记一个 = 假成功，少登记一个 = 假不可用。
+        // 只列业务 op（`hello`/`session.*` 属生命周期，04 §2.1）。
+        capabilities: proto::Method::ALL
+            .iter()
+            .copied()
+            .filter(|m| m.is_business_op() && m.implemented())
+            .map(|m| m.as_str().to_string())
+            .collect(),
         backend: BackendInfo {
             name: "wslbridge".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),

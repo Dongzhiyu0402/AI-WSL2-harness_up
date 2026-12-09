@@ -3,7 +3,10 @@
 //! 不为未实现的 op 预先建文件——空壳会诱使人在里面写错位置的代码（08 §3）。
 
 pub mod exec;
+pub mod fs_list;
+pub mod fs_read;
 pub mod hello;
+pub mod route;
 
 /// 网络模式（04 §4.2）。只能在 `session.open` 定，不许 per-op 切换。
 ///

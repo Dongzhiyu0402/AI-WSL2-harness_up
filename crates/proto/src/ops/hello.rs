@@ -31,6 +31,10 @@ pub struct HelloParams {
 #[serde(rename_all = "snake_case")]
 pub struct HelloResult {
     pub proto: String,
+    /// 本构建**真的实现**了的 op 名（`exec` / `route.resolve` / `fs.read` / `fs.list`）。
+    /// 适配器据此在本地就拦住不支持的调用，而不是发过来吃一个 `METHOD_NOT_FOUND`。
+    /// 少登记一个 = 调用方以为不可用；多登记一个 = 假成功。
+    pub capabilities: Vec<String>,
     pub backend: BackendInfo,
     pub distro: DistroInfo,
     pub sandbox: SandboxInfo,
