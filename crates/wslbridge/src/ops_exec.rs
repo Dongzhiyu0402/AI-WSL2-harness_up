@@ -9,9 +9,9 @@
 use serde_json::Value;
 
 use proto::{
-    ErrorCode, ErrorData, ExecParams, Reason, MAX_ARGV_COUNT, MAX_ARGV_STRLEN, MAX_ENV_COUNT,
-    MAX_MAX_OUTPUT_BYTES, MAX_STDIN_INLINE_BYTES, MAX_TIMEOUT_MS, MIN_MAX_OUTPUT_BYTES,
-    MIN_TIMEOUT_MS, PATH_MAX,
+    ErrorCode, ErrorData, ExecParams, Reason, MAX_ARGV_COUNT, MAX_ARGV_STRLEN,
+    MAX_ENV_COUNT, MAX_MAX_OUTPUT_BYTES, MAX_STDIN_INLINE_BYTES, MAX_TIMEOUT_MS,
+    MIN_MAX_OUTPUT_BYTES, MIN_TIMEOUT_MS, PATH_MAX,
 };
 use execops::ExecRequest;
 
@@ -29,6 +29,13 @@ pub fn handle(app: &App, params: &Value) -> Result<Value, Box<ErrorData>> {
     // 沙箱不可用 → 一次都不 spawn（D08 fail-closed），返回与 hello 相同的错误。
     let ready = app.readiness.as_ref().map_err(|e| e.clone())?;
 
+    // 显式挂载：必须在 spawn 前全部校验完（越界/覆盖系统目录/写权限都要在这里拦）。
+    let mounts = crate::mounts::mount_plan(
+        &app.allow,
+        app.allow.home(),
+        p.mounts.as_deref().unwrap_or(&[]),
+    )?;
+
     let req = ExecRequest {
         pinned: &ready.bwrap,
         caller: app.caller,
@@ -37,6 +44,7 @@ pub fn handle(app: &App, params: &Value) -> Result<Value, Box<ErrorData>> {
         net: app.net,
         sandbox_level: ready.level,
         etc_binds: &ready.etc.binds,
+        mounts: &mounts,
     };
 
     let result = execops::exec(&req)?;

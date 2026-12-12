@@ -21,7 +21,7 @@ pub use limits::{
     SESSION_TTL_MS,
 };
 pub use method::{method_not_found, Method};
-pub use ops::exec::{ExecParams, ExecResult, ExecSandbox, PayloadEncoding};
+pub use ops::exec::{ExecParams, ExecResult, ExecSandbox, MountSpec, PayloadEncoding};
 pub use ops::fs_list::{FsEntry, FsListParams, FsListResult};
 pub use ops::fs_read::{FsReadParams, FsReadResult};
 pub use ops::fs_write::{FsWriteParams, FsWriteResult, WriteMode};

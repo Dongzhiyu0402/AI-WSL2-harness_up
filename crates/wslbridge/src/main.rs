@@ -13,6 +13,7 @@ mod bench;
 mod cli;
 mod fd;
 mod logging;
+mod mounts;
 mod ops_exec;
 mod ops_fs;
 mod ops_fs_write;
@@ -25,6 +26,9 @@ mod tests_fs;
 
 #[cfg(test)]
 mod tests_fs_write;
+
+#[cfg(test)]
+mod tests_mounts;
 
 use std::io::Write;
 use std::path::PathBuf;

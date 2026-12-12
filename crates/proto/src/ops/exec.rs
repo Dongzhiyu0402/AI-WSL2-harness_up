@@ -44,6 +44,30 @@ pub struct ExecParams {
     /// 审计标签：`host` | `distro` | `short` | `io_bulk` | `build` | `unknown`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_class: Option<String>,
+
+    /// **显式挂载**（04 §4.3 的 opt-in）。沙箱默认只挂 `cwd`，所以 `cargo`/`npm` 装在
+    /// `$HOME` 里时沙箱内看不到它；要跑构建必须在这里显式加挂，而不是默认放开整份 `$HOME`
+    /// ——`$HOME` 里有 `~/.ssh`、`~/.gnupg`，默认挂等于把私钥交给沙箱里的进程。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounts: Option<Vec<MountSpec>>,
+}
+
+/// 一次显式挂载。`src` 必须过 allowlist；`dst` 只允许落在 `$HOME` 之下。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct MountSpec {
+    /// 宿主路径（必须能通过 allowlist 判定）。
+    pub src: String,
+    /// 沙箱内目标路径（绝对路径）。缺省等于 `src`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst: Option<String>,
+    /// `ro` | `rw`。默认 `ro`：**写权限要显式要**。
+    #[serde(default = "default_mount_mode")]
+    pub mode: String,
+}
+
+fn default_mount_mode() -> String {
+    "ro".to_string()
 }
 
 /// 捕获字节的表示方式。

@@ -29,6 +29,9 @@ struct Plan<'a> {
     /// `/etc` 的逐文件只读覆盖（04 §4.4）：`(宿主路径, 沙箱内目标)`。
     /// **必须排在 `--ro-bind /etc /etc` 之后**，否则会被整目录 bind 盖掉。
     etc_binds: &'a [(String, String)],
+    /// 调用方显式要求的挂载：`(宿主, 沙箱内, 是否可写)`（04 §4.3 的 opt-in）。
+    /// 默认 `ro`——写权限要显式要，因为 rw 挂载能改宿主文件。
+    mounts: &'a [(String, String, bool)],
 }
 
 /// exec 的 argv。T0 默认：Ubuntu-24.04 布局 + `isolated` 网络。
@@ -62,7 +65,7 @@ pub fn build_argv_full(
     net: NetMode,
     layout: &HostLayout,
 ) -> Vec<String> {
-    build_argv_full_with_etc(bwrap, caller_uid, caller_gid, p, net, layout, &[])
+    build_argv_full_with_etc(bwrap, caller_uid, caller_gid, p, net, layout, &[], &[])
 }
 
 /// 同 [`build_argv_full`]，但带上 `/etc` 的逐文件只读覆盖（04 §4.4）。
@@ -77,6 +80,7 @@ pub fn build_argv_full_with_etc(
     net: NetMode,
     layout: &HostLayout,
     etc_binds: &[(String, String)],
+    mounts: &[(String, String, bool)],
 ) -> Vec<String> {
     let env = effective_env(p);
     let cwd = effective_cwd(p, env_value(&env, "HOME"));
@@ -88,6 +92,7 @@ pub fn build_argv_full_with_etc(
         env: &env,
         extra_binds: &[],
         etc_binds,
+        mounts,
     };
     let mut out = compose(bwrap, &plan);
     out.push("--".to_string());
@@ -131,6 +136,7 @@ pub fn build_probe_argv_with_layout(
         env: &env,
         extra_binds: &binds,
         etc_binds: &[],
+        mounts: &[],
     };
     let mut out = compose(bwrap, &plan);
     out.push("--".to_string());
@@ -146,8 +152,7 @@ fn compose(bwrap: &Path, plan: &Plan) -> Vec<String> {
     // 显式 realpath 过的绝对路径（D28），此后不再查 PATH。
     out.push(bwrap.to_string_lossy().into_owned());
 
-    // 身份不进 argv（D29 路线 B）。这里取用一次，是为了让"拿到了但故意没用"
-    // 这件事显式可查——否则下一个人看到签名里有 uid，就会"顺手"加一条 `--uid`。
+    // 身份不进 argv（D29 路线 B）：取用一次但故意不用，让这件事显式可查。
     let _identity = plan.caller;
 
     // ---- 1) 生命周期与终端 ----
@@ -175,26 +180,22 @@ fn compose(bwrap: &Path, plan: &Plan) -> Vec<String> {
     out.push("--cap-drop".to_string());
     out.push("ALL".to_string());
 
-    // ---- 4) 伪文件系统 ----
-    // 配合 --unshare-pid 必须重挂 /proc，否则绝大多数工具失败（04 §4.1）
+    // ---- 4) 伪文件系统（04 §4.1）----
     out.push("--proc".to_string());
     out.push("/proc".to_string());
-    // 最小 devtmpfs：null/zero/full/random/urandom/tty；不含 /dev/vsock（A9）
+    // 最小 devtmpfs；不含 /dev/vsock（A9）
     out.push("--dev".to_string());
     out.push("/dev".to_string());
-    // /tmp /run /var/tmp 一律 tmpfs：/run 为 tmpfs 同时是 interop 堵法之一（A3）
-    // volatile-ok: 这里是**在沙箱内挂 tmpfs**，不是把我们的状态写进宿主的 /tmp（D35）。
+    // volatile-ok: 沙箱内挂 tmpfs；/run 为 tmpfs 同时是 interop 堵法（A3/D35）。
     for dir in ["/tmp", "/run", "/var/tmp"] {
         out.push("--tmpfs".to_string());
         out.push(dir.to_string());
     }
 
     // ---- 5) 只读挂载 ----
-    // 逐目录 bind，**不用** `--ro-bind / /`：后者会把 /mnt/c 一并带进来，
-    // 而 ro-bind 不阻断执行（execve 只要读 + 执行位）→ 等于把 Windows 用户态交给沙箱。
-    // 这正是 04 §4.1 已否决的方案，也是 D21 的来源。
+    // 逐目录 bind，不用 `--ro-bind / /`：ro-bind 不阻断 execve，等于把 /mnt/c 交给沙箱（D21）。
     push_ro_bind(&mut out, "/usr", "/usr");
-    // /usr/lib/wsl 是 WSL 专有库（libcuda / libd3d），挂了会重开 GPU 与 interop 面
+    // /usr/lib/wsl（libcuda/libd3d）会重开 GPU 与 interop 面
     if plan.layout.has_usr_lib_wsl {
         out.push("--tmpfs".to_string());
         out.push("/usr/lib/wsl".to_string());
@@ -212,13 +213,8 @@ fn compose(bwrap: &Path, plan: &Plan) -> Vec<String> {
         push_symlinked_or_bound(&mut out, plan.layout.usr_merge, "/libx32", "usr/libx32");
     }
     // ---- /etc：tmpfs + 逐项只读 bind（04 §4.4）----
-    //
-    // 不再整目录 `--ro-bind /etc /etc`：宿主 `resolv.conf` 是指向 `/mnt` 的符号链接，
-    // 整目录 bind 会把它带成**悬空链接**，而只读挂载里又建不了文件去覆盖它。
-    // tmpfs 之后目标可写，覆盖才成立。
-    //
-    // `etc_binds` 为空时**回退整目录 bind**：宁可让 resolv.conf 悬空，也不能让 /etc 空着
-    // ——空 /etc 会让 passwd/group/certs 全丢，工具会以最难查的方式失败。
+    // 整目录 bind 会把宿主指向 /mnt 的 resolv.conf 带成悬空链接，而只读挂载里建不了文件覆盖它。
+    // `etc_binds` 为空时回退整目录 bind —— 空 /etc 会让 passwd/certs 全丢，失败更难查。
     if plan.etc_binds.is_empty() {
         push_ro_bind(&mut out, "/etc", "/etc");
     } else {
@@ -230,13 +226,18 @@ fn compose(bwrap: &Path, plan: &Plan) -> Vec<String> {
             out.push(dst.clone());
         }
     }
-
-    // /mnt 完全不挂、/init 不挂：不是"忘了写"，是 04 §4.1 的硬要求。
+    // /mnt 与 /init 完全不挂：04 §4.1 硬要求（interop 逃逸面）。
 
     // ---- 6) 可写挂载 ----
     push_rw_bind(&mut out, plan.cwd);
     for bind in plan.extra_binds {
         push_rw_bind(&mut out, bind.as_str());
+    }
+    // 显式挂载（04 §4.3）：默认 ro，rw 必须由调用方显式要。
+    for (src, dst, rw) in plan.mounts {
+        out.push(if *rw { "--bind" } else { "--ro-bind" }.to_string());
+        out.push(src.clone());
+        out.push(dst.clone());
     }
 
     // ---- 7) 环境：先清空，再逐项白名单 ----

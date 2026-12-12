@@ -34,6 +34,9 @@ pub struct ExecRequest<'a> {
     /// `/etc` 的逐文件只读覆盖（04 §4.4），启动时算好、每次 exec 复用。
     /// 缺省空切片即可——没有覆盖时行为与之前**完全一致**。
     pub etc_binds: &'a [(String, String)],
+    /// 调用方显式要求的挂载：`(宿主, 沙箱内, 是否可写)`（04 §4.3）。
+    /// 空切片 = 只挂 cwd，与此前行为一致。
+    pub mounts: &'a [(String, String, bool)],
 }
 
 /// 执行一次 `exec`。
@@ -63,6 +66,7 @@ pub fn exec(req: &ExecRequest<'_>) -> ErrorResult<ExecResult> {
         req.net,
         req.layout,
         req.etc_binds,
+        req.mounts,
     );
 
     let stdin_bytes = req.params.stdin.as_ref().map(|s| s.as_bytes().to_vec());
