@@ -94,7 +94,9 @@ fn applies_requested_mode() {
     let app = app_for(&dir);
     let target = dir.join("c.sh");
     let body = format!(
-        r#"{{"path":"{}","data":"#!/bin/sh\n","mode":493}}"#,
+        // 用 r## 定界：内容里有 `"#!`（shebang），而 r#"..."# 的结束标记正是 `"#`，
+        // 会提前截断字符串 —— 实测就是这么红的。
+        r##"{{"path":"{}","data":"#!/bin/sh\n","mode":493}}"##,
         target.display()
     );
     call(&app, &body).expect("写成功");
