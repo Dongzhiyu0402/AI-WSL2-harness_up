@@ -33,7 +33,11 @@ ls -l /etc/ld.so.preload 2>&1 || echo "(不存在，预期)"
 echo "-- 本后端算出来的覆盖缓存 --"
 ls -l "$HOME/.cache/wslbridge/etc-overrides/" 2>&1 || echo "(没有覆盖缓存：说明宿主 resolv.conf 是普通文件，本来就不需要复制)"
 
-line "1 沙箱内 /etc/resolv.conf 是否可读、非空、不悬空"
+line "0.5 回归项：沙箱本身还能起来吗（上一版 /etc 覆盖让它完全起不来）"
+S="$(send '{"jsonrpc":"2.0","id":9,"method":"exec","params":{"argv":["true"]}}')"
+printf '%s\n' "$S"
+
+line "1 沙箱内 /etc/resolv.conf（当前预期：悬空 —— K14 未修）"
 A="$(send '{"jsonrpc":"2.0","id":1,"method":"exec","params":{"argv":["sh","-c","ls -l /etc/resolv.conf; echo ---; head -3 /etc/resolv.conf; echo ---; wc -c /etc/resolv.conf"]}}')"
 printf '%s\n' "$A"
 
@@ -48,18 +52,18 @@ printf '%s\n' "$C"
 line "4 判定"
 verdict() { printf '  %-38s %s\n' "$1" "$2"; }
 
-# 4.1 resolv.conf 在沙箱内可读（读不出内容 = 悬空链接，K14 没修好）
-if printf '%s' "$A" | grep -qE 'nameserver|search|options'; then
-  verdict "resolv.conf 在沙箱内可读" "PASS"
+# 4.0 回归项：沙箱必须能起来（这是硬判据）
+if printf '%s' "$S" | grep -q '"exit_code":0'; then
+  verdict "沙箱可用（true 返回 0）" "PASS"
 else
-  verdict "resolv.conf 在沙箱内可读" "FAIL（内容为空或读不到）"
+  verdict "沙箱可用（true 返回 0）" "FAIL —— bwrap 起不来，先修这个"
 fi
 
-# 4.2 不能是 No such file（悬空链接的典型症状）
-if printf '%s' "$A" | grep -q "No such file"; then
-  verdict "resolv.conf 不悬空" "FAIL（沙箱内看到 No such file）"
+# 4.1 resolv.conf 现状（K14 未修，**悬空是已知限制，不是新故障**）
+if printf '%s' "$A" | grep -qE 'nameserver|search|options'; then
+  verdict "resolv.conf 在沙箱内可读" "PASS（K14 已修？）"
 else
-  verdict "resolv.conf 不悬空" "PASS"
+  verdict "resolv.conf 在沙箱内可读" "已知限制 K14（悬空，未修）"
 fi
 
 # 4.3 沙箱内应当**看不到网络**（isolated 是设计，不是故障）
