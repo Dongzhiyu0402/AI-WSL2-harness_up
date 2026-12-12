@@ -18,7 +18,7 @@ pub mod probe;
 pub mod spec;
 
 pub use argv::{
-    build_argv, build_argv_full, build_argv_with_layout, build_probe_argv,
+    build_argv, build_argv_full, build_argv_full_with_etc, build_argv_with_layout, build_probe_argv,
     build_probe_argv_with_layout,
 };
 pub use probe::{

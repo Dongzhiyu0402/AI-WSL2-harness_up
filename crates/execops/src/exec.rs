@@ -14,7 +14,7 @@ use proto::{
     ErrorCode, ErrorData, ExecParams, ExecResult, ExecSandbox, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_TIMEOUT_MS,
 };
-use sandbox::{build_argv_full, CallerIdentity, HostLayout};
+use sandbox::{build_argv_full_with_etc, CallerIdentity, HostLayout};
 
 use crate::bwrap::PinnedBwrap;
 use crate::spawn::{self, SpawnError};
@@ -31,6 +31,9 @@ pub struct ExecRequest<'a> {
     pub params: &'a ExecParams,
     pub net: NetMode,
     pub sandbox_level: &'a str,
+    /// `/etc` 的逐文件只读覆盖（04 §4.4），启动时算好、每次 exec 复用。
+    /// 缺省空切片即可——没有覆盖时行为与之前**完全一致**。
+    pub etc_binds: &'a [(String, String)],
 }
 
 /// 执行一次 `exec`。
@@ -52,13 +55,14 @@ pub fn exec(req: &ExecRequest<'_>) -> ErrorResult<ExecResult> {
         .max_output_bytes
         .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES) as usize;
 
-    let argv = build_argv_full(
+    let argv = build_argv_full_with_etc(
         &req.pinned.path,
         req.caller.uid,
         req.caller.gid,
         req.params,
         req.net,
         req.layout,
+        req.etc_binds,
     );
 
     let stdin_bytes = req.params.stdin.as_ref().map(|s| s.as_bytes().to_vec());

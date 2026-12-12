@@ -32,6 +32,7 @@ pub mod allow;
 pub mod b64;
 pub mod bwrap;
 pub mod collect;
+pub mod etc;
 pub mod exec;
 pub mod open;
 pub mod path;
@@ -47,6 +48,7 @@ pub use bwrap::{
     CONFIG_ENV, MIN_BWRAP_VERSION, PRIVATE_BWRAP_PATH,
 };
 pub use collect::Collected;
+pub use etc::{bind_args as etc_bind_args, describe_masked as etc_describe_masked, prepare as prepare_etc, EtcOverrides};
 pub use exec::{exec, ExecRequest};
 pub use open::{etag_of, open_ro, verify_no_symlink_chain, OpenedRead};
 pub use path::{classify, lex_normalize, starts_with_components, AllowList, Plane, Route};

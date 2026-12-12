@@ -26,6 +26,9 @@ struct Plan<'a> {
     env: &'a [(String, String)],
     /// 额外可写 bind（A10 探针的 scratch 走这里）。
     extra_binds: &'a [String],
+    /// `/etc` 的逐文件只读覆盖（04 §4.4）：`(宿主路径, 沙箱内目标)`。
+    /// **必须排在 `--ro-bind /etc /etc` 之后**，否则会被整目录 bind 盖掉。
+    etc_binds: &'a [(String, String)],
 }
 
 /// exec 的 argv。T0 默认：Ubuntu-24.04 布局 + `isolated` 网络。
@@ -59,6 +62,22 @@ pub fn build_argv_full(
     net: NetMode,
     layout: &HostLayout,
 ) -> Vec<String> {
+    build_argv_full_with_etc(bwrap, caller_uid, caller_gid, p, net, layout, &[])
+}
+
+/// 同 [`build_argv_full`]，但带上 `/etc` 的逐文件只读覆盖（04 §4.4）。
+///
+/// 覆盖只影响 bind 顺序，不影响其它任何开关——`/etc` 例外不该让 argv 的其余部分变得不同，
+/// 否则"探针与 exec 同一套"（C1）就不成立了。
+pub fn build_argv_full_with_etc(
+    bwrap: &Path,
+    caller_uid: u32,
+    caller_gid: u32,
+    p: &ExecParams,
+    net: NetMode,
+    layout: &HostLayout,
+    etc_binds: &[(String, String)],
+) -> Vec<String> {
     let env = effective_env(p);
     let cwd = effective_cwd(p, env_value(&env, "HOME"));
     let plan = Plan {
@@ -68,6 +87,7 @@ pub fn build_argv_full(
         cwd: &cwd,
         env: &env,
         extra_binds: &[],
+        etc_binds,
     };
     let mut out = compose(bwrap, &plan);
     out.push("--".to_string());
@@ -110,6 +130,7 @@ pub fn build_probe_argv_with_layout(
         cwd: &spec.cwd,
         env: &env,
         extra_binds: &binds,
+        etc_binds: &[],
     };
     let mut out = compose(bwrap, &plan);
     out.push("--".to_string());
@@ -192,6 +213,13 @@ fn compose(bwrap: &Path, plan: &Plan) -> Vec<String> {
     }
     // passwd / group / nsswitch / resolv.conf 的来源
     push_ro_bind(&mut out, "/etc", "/etc");
+    // `/etc` 的三例外（04 §4.4）：resolv.conf / hosts 的副本、被掩掉的 ld.so.preload。
+    // 顺序必须在这里——放在 `/etc` 之前会被整目录 bind 盖掉，症状是"沙箱里 DNS 又挂了"。
+    for (host, dst) in plan.etc_binds {
+        out.push("--ro-bind".to_string());
+        out.push(host.clone());
+        out.push(dst.clone());
+    }
 
     // /mnt 完全不挂、/init 不挂：不是"忘了写"，是 04 §4.1 的硬要求。
 

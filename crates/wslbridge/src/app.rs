@@ -26,6 +26,9 @@ pub struct Ready {
     /// `full` —— T0 只覆盖 F1/F2/A10；A1–A9 未实现，见 [`bring_up_sandbox`] 的说明。
     pub level: &'static str,
     pub assertions: Assertions,
+    /// `/etc` 三例外算好的覆盖（04 §4.4）：resolv.conf / hosts 的副本、被掩掉的 preload。
+    /// 启动时算一次并复用——每次 exec 都复制两份文件会拖慢 2.5ms 的路径。
+    pub etc: execops::EtcOverrides,
 }
 
 pub struct App {
@@ -152,6 +155,19 @@ fn bring_up_sandbox(
         detail: Some(format!("file owner == inside id -u == {}", caller.uid)),
     });
 
+    // `/etc` 三例外（04 §4.4）：放进 Ready 只算一次。
+    // 失败不致命——没有 DNS 是"部分命令失败"，起不来是"全都失败"。
+    let etc = match execops::state_root() {
+        Ok(root) => execops::prepare_etc(&root),
+        Err(_) => execops::EtcOverrides::default(),
+    };
+    if let Some(msg) = execops::etc_describe_masked(&etc) {
+        logging::line("etc_override", &msg);
+    }
+    for (host, dst) in &etc.binds {
+        logging::line("etc_override", &format!("{dst} <- {host}"));
+    }
+
     Ok(Ready {
         bwrap,
         level: "full",
@@ -159,6 +175,7 @@ fn bring_up_sandbox(
             probe_ok: true,
             checked,
         },
+        etc,
     })
 }
 

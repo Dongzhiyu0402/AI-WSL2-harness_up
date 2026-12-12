@@ -63,6 +63,7 @@
 | D46 | 三臂对照的最终解释 | A 152.5 / B 16.5 / C 75.4 / **D 2.507**（ms，空载荷 p50）。**D 比 Windows 原生 CreateProcess 还快 6.6 倍**——说明 M0 测到的 75ms 里绝大部分是 `wsl.exe` 冷启动，沙箱执行本身约 2.5ms。这从数据上确认了 D34 的归因：「常驻连接是必需品，不是优化项」。业务折算（公式，仅单进程 IO/搜索类）：tar ≈29ms（对直连 9 倍）、grep ≈6ms（22 倍）——**属预估，需 `fs.*` 落地后实测** | 我裁；数据支撑 |
 | D47 | 沙箱内「命令不存在」的语义 | 实测：`definitely-not-a-command` 返回 `exit_code:1` + stderr `bwrap: execvp ... No such file or directory`，**不是** `SPAWN_FAILED`、也不是 shell 的 127。**这是对的**：spawn（bwrap）成功，失败的是沙箱内那条命令，按 D16/§2.7 属「结果」不是「后端产不出结果」。→ 调用方只能靠 `exit_code` + stderr 判断；此语义须写入 04 §2.2，且测试侧的断言要照此改（我原脚本断言「未知命令必须报 error」，是错的） | 实测发现；我裁，并认自己判据错误 |
 
+| D48 | `/etc` 三例外：**启动时快照 + 逐文件 ro-bind 覆盖**（替代 K14 的"SANDBOX 内 DNS 全废"） | 04 §4.4 落地：`resolv.conf` / `hosts` 若为指向 `/mnt`、`/run` 的符号链接 → 复制内容到 `<state_root>/etc-overrides/` 再 `--ro-bind` 到原位；`ld.so.preload` 存在且非空 → 空文件覆盖 + 审计日志。**判据用 `symlink_metadata` + `read_link`，不用 `exists()`**——后者会跟着链接走，宿主侧能看到 `/mnt`，于是漏掉这个例外。覆盖在**启动时算一次**存进 `Ready`，不进 2.5ms 的 exec 热路径。**代价：VPN 切换或改 `/etc/resolv.conf` 后需重启后端**（写进 README，不藏着）。覆盖 argv 由 `sandbox::build_argv_full_with_etc` 注入，**位置必须在 `--ro-bind /etc /etc` 之后**，否则被整目录 bind 盖掉 | 我实现；契约依据 04 §4.4 |
 ## 待决策（等用户拍板，每条带推荐项）
 
 | 编号 | 问题 | 选项 | 推荐 | 不定的后果 |

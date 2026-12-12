@@ -118,7 +118,8 @@ powershell -ExecutionPolicy Bypass -File scripts/setup/02-m0-baseline.ps1
 - **opt-out 会让风险等级变掉**：默认模式下沙箱内看不见 Windows 面；一旦 opt-out，Windows 用户态整个可见，逃逸面从「内核 0day」扩到「任意 Windows 二进制」。所以此时「MVP 不上 seccomp」这条从可接受变成不可接受——opt-out 只适合单人个人机上的短时调试。
 - 后端有两类平面：Linux 平面由 bwrap 约束；Windows 平面（盘符路径、`\\wsl$`、`/mnt/c`）由路由层判定归属。`\\wsl$` 反向写入无法被路径权限拦住，因此**本仓库不承诺「沙箱内文件可信」**。
 - **本工具不判断被执行内容本身是否安全**；沙箱的作用是限制它能碰到什么，不是审查它做了什么。经 Windows 侧写入发行版的脚本，在沙箱内会被照常执行——这一点不隐瞒，也不打算靠拦截解决。
-- **已知限制 K14（T0 未修，M1-T1 准入）**：沙箱内 `/etc/resolv.conf` 常是悬空符号链接（WSL 下它指向 `/mnt/wslg`，而 `/mnt` 刻意不挂）→ **DNS 不可用**。执行 `true`、`ls`、`tar` 这类不联网的命令不受影响，但 **`npm i` / `cargo fetch` / `apt` 会以 `getaddrinfo` 失败告终**。这不是 bug，是当前范围取舍；在此实现之前不要用它跑联网安装。
+- **K14 已修（M1-T1c）**：沙箱内 `/etc` 的三例外按 04 §4.4 处理——`resolv.conf` / `hosts` 若是指向 `/mnt`、`/run` 的符号链接，就把**内容复制**到状态目录再 `--ro-bind` 覆盖；`ld.so.preload` 若存在且非空则用空文件掩掉并记审计。
+  **代价（不藏着）**：覆盖在**启动时算一次**，所以切换 VPN 或改 `/etc/resolv.conf` 后，需要重启后端才生效。
 - 已知残留风险（详见 `docs/04` §4.7）：默认允许 `$HOME` 读写（否则第一天不可用），未列入 deny 的凭据仍可读；MVP 不上 seccomp，挡不住定向 syscall 逃逸。多租户共享后端前必须改配置。
 
 ## 许可

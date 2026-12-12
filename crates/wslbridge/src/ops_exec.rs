@@ -36,6 +36,7 @@ pub fn handle(app: &App, params: &Value) -> Result<Value, Box<ErrorData>> {
         params: &parsed,
         net: app.net,
         sandbox_level: ready.level,
+        etc_binds: &ready.etc.binds,
     };
 
     let result = execops::exec(&req)?;
