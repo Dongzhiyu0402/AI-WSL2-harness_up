@@ -15,7 +15,7 @@
 //! 覆盖**在启动时算一次**并缓存进 `Ready`：每次 exec 都复制两份文件会把 2.5ms 的路径拖慢。
 //! 代价是 VPN 切换后要重启后端才生效——写进限制，不藏着。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::ensure_dir;
 
@@ -120,6 +120,7 @@ pub fn bind_args(overrides: &EtcOverrides) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn tmpdir(tag: &str) -> PathBuf {
         let base = crate::state_root().expect("state root");
