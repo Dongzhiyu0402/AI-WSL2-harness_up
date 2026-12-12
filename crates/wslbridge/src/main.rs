@@ -37,8 +37,8 @@ fn main() -> ExitCode {
     match cli::parse_args(&argv) {
         Ok(Args::Version) => print_version(),
         Ok(Args::Help) => write_stdout(cli::USAGE),
-        Ok(Args::Stdio { bwrap }) => run_stdio(bwrap),
-        Ok(Args::BenchT0 { n, warmup, bwrap }) => run_bench(n, warmup, bwrap),
+        Ok(Args::Stdio { bwrap, net }) => run_stdio(bwrap, net),
+        Ok(Args::BenchT0 { n, warmup, bwrap, net }) => run_bench(n, warmup, bwrap, net),
         Err(msg) => {
             logging::line("usage_error", &msg);
             ExitCode::from(2)
@@ -46,7 +46,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_stdio(bwrap: Option<PathBuf>) -> ExitCode {
+fn run_stdio(bwrap: Option<PathBuf>, net: cli::NetChoice) -> ExitCode {
     let mut out = match fd::claim_protocol_fd() {
         Ok(f) => f,
         Err(e) => {
@@ -58,7 +58,7 @@ fn run_stdio(bwrap: Option<PathBuf>) -> ExitCode {
         }
     };
 
-    let app = app::bootstrap(bwrap);
+    let app = app::bootstrap(bwrap, net);
     match rpc::serve(&app, &mut out) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -68,8 +68,8 @@ fn run_stdio(bwrap: Option<PathBuf>) -> ExitCode {
     }
 }
 
-fn run_bench(n: usize, warmup: usize, bwrap: Option<PathBuf>) -> ExitCode {
-    let app = app::bootstrap(bwrap);
+fn run_bench(n: usize, warmup: usize, bwrap: Option<PathBuf>, net: cli::NetChoice) -> ExitCode {
+    let app = app::bootstrap(bwrap, net);
     match bench::run(&app, n, warmup) {
         Ok(text) => write_stdout(&format!("{text}\n")),
         Err(msg) => {

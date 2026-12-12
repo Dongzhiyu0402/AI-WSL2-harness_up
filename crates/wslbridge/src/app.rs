@@ -46,7 +46,7 @@ pub struct App {
 }
 
 /// 启动序列。**任何一步失败都不退出进程**，只把结论记进 `readiness`。
-pub fn bootstrap(bwrap_arg: Option<PathBuf>) -> App {
+pub fn bootstrap(bwrap_arg: Option<PathBuf>, net_choice: crate::cli::NetChoice) -> App {
     // SAFETY: geteuid/getegid 无参数、无别名，任何时刻调用都安全。
     let caller = CallerIdentity::new(unsafe { libc::geteuid() }, unsafe { libc::getegid() });
     let layout = probe_layout();
@@ -57,13 +57,25 @@ pub fn bootstrap(bwrap_arg: Option<PathBuf>) -> App {
 
     let readiness = bring_up_sandbox(bwrap_arg.as_deref(), caller, &layout);
 
+    // 网络模式（04 §4.2）：T1 还没有 `session.open`，先用进程级 `--net` 代替。
+    // `shared` 必须留审计痕——它是"数据可能离开沙箱"的唯一开关。
+    let net = match net_choice {
+        crate::cli::NetChoice::Isolated => NetMode::Isolated,
+        crate::cli::NetChoice::Shared => NetMode::Shared,
+    };
+    if net == NetMode::Shared {
+        logging::line(
+            "net_shared",
+            "sandbox can reach the network; data can leave the sandbox (CLI --net shared)",
+        );
+    }
+
     App {
         caller,
         layout,
         limits,
         distro,
-        // T0 没有 session.open，网络按默认值（04 §4.2）
-        net: NetMode::Isolated,
+        net,
         allow,
         bound_distro,
         readiness,
@@ -155,16 +167,11 @@ fn bring_up_sandbox(
         detail: Some(format!("file owner == inside id -u == {}", caller.uid)),
     });
 
-    // `/etc` 三例外（04 §4.4）：放进 Ready 只算一次。
-    // **但只在真的接进 argv 时才做**（`execops::etc::ACTIVE`）：
-    // 复制了却不用，只会让日志报告一个没发生的事实。
-    let etc = if execops::etc::ACTIVE {
-        match execops::state_root() {
-            Ok(root) => execops::prepare_etc(&root),
-            Err(_) => execops::EtcOverrides::default(),
-        }
-    } else {
-        execops::EtcOverrides::default()
+    // `/etc` 清单（04 §4.4）：沙箱里 /etc 是 tmpfs，所以这份清单就是沙箱 /etc 的全部内容。
+    // 启动时算一次；为空时 `sandbox` 会自动回退成整目录 bind（见 argv.rs 的说明）。
+    let etc = match execops::state_root() {
+        Ok(root) => execops::prepare_etc(&root),
+        Err(_) => execops::EtcOverrides::default(),
     };
     if let Some(msg) = execops::etc_describe_masked(&etc) {
         logging::line("etc_override", &msg);

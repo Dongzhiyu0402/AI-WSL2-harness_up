@@ -211,25 +211,25 @@ fn compose(bwrap: &Path, plan: &Plan) -> Vec<String> {
     if plan.layout.has_libx32 {
         push_symlinked_or_bound(&mut out, plan.layout.usr_merge, "/libx32", "usr/libx32");
     }
-    // passwd / group / nsswitch / resolv.conf 的来源
-    push_ro_bind(&mut out, "/etc", "/etc");
-    // `/etc` 的三例外（04 §4.4）：**当前关闭**，原因见下。
+    // ---- /etc：tmpfs + 逐项只读 bind（04 §4.4）----
     //
-    // 实测：在 `--ro-bind /etc /etc` 之后再 `--ro-bind <copy> /etc/resolv.conf` 会让
-    // bwrap 直接失败 —— `bwrap: Can't create file at /etc/resolv.conf: No such file or directory`，
-    // 而且**整个 exec 都跑不起来**（不是 DNS 不通，是沙箱起不来）。
+    // 不再整目录 `--ro-bind /etc /etc`：宿主 `resolv.conf` 是指向 `/mnt` 的符号链接，
+    // 整目录 bind 会把它带成**悬空链接**，而只读挂载里又建不了文件去覆盖它。
+    // tmpfs 之后目标可写，覆盖才成立。
     //
-    // 根因（两个叠加）：
-    // ① 宿主 `/etc/resolv.conf` 是**符号链接**指向 `/mnt/wsl/resolv.conf`，而 `/mnt` 不挂
-    //    → 该路径在沙箱内是**悬空链接**，bwrap 在只读挂载的 /etc 上创建目标时，跟随这个
-    //    悬空链接得到 ENOENT；
-    // ② `/etc` 本身是只读 bind，不能在其中新建文件。
-    //
-    // 正确修法不是"再试一次"，而是**把 /etc 变成 tmpfs，逐个只读 bind 需要的文件**
-    // （passwd / group / nsswitch.conf / hosts / resolv.conf / ld.so.cache / ssl …）。
-    // 那是一次结构性改动，需要单独一段与一次真机验证；在此之前**宁可 DNS 文件悬空，
-    // 也不能让沙箱起不来**。
-    let _ = plan.etc_binds; // 保留参数与调用链，等 /etc-as-tmpfs 落地后接回来
+    // `etc_binds` 为空时**回退整目录 bind**：宁可让 resolv.conf 悬空，也不能让 /etc 空着
+    // ——空 /etc 会让 passwd/group/certs 全丢，工具会以最难查的方式失败。
+    if plan.etc_binds.is_empty() {
+        push_ro_bind(&mut out, "/etc", "/etc");
+    } else {
+        out.push("--tmpfs".to_string());
+        out.push("/etc".to_string());
+        for (host, dst) in plan.etc_binds {
+            out.push("--ro-bind".to_string());
+            out.push(host.clone());
+            out.push(dst.clone());
+        }
+    }
 
     // /mnt 完全不挂、/init 不挂：不是"忘了写"，是 04 §4.1 的硬要求。
 
