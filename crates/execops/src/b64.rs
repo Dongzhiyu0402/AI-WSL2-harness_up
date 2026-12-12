@@ -1,11 +1,11 @@
-//! 最小 base64 编码（RFC 4648，带 padding）。
+//! 最小 base64 编解码（RFC 4648，带 padding）。
 //!
-//! 为什么要自己写 25 行而不引依赖：本项目的二进制要"单文件静态、无运行时依赖"（D02），
-//! 而 base64 只在一个地方用（非 UTF-8 输出）。为 25 行代码引一个 crate，
-//! 换来的只是多一个需要审计的供应链环节。
+//! 为什么要自己写而不引依赖：本项目的二进制要"单文件静态、无运行时依赖"（D02），
+//! 而 base64 只用在两处（非 UTF-8 输出编码、`fs.write` 的 base64 入参）。
+//! 为几十行代码引一个 crate，换来的只是多一个需要审计的供应链环节。
 //!
-//! **只做编码，不做解码**：解码在上层（适配器）做，后端不需要把 base64 解回字节
-//! ——需要那样做的场景（`fs.write` 的 base64 入参）不在 T0 范围内，届时再补。
+//! 解码**严格**：长度必须是 4 的倍数、padding 只许出现在末尾、不许夹空白或换行。
+//! 宽松解码会让"我传的 base64 有错"变成"写进去的内容不对"，而后者更难查。
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -33,6 +33,56 @@ pub fn encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+/// 解码 base64。任一处不合法返回 `None`（不返回"尽量解出来的那部分"）。
+pub fn decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut acc: u32 = 0;
+    let mut pad: usize = 0;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                // padding 只允许出现在最后 4 字节组的末尾
+                if i < bytes.len().saturating_sub(2) {
+                    return None;
+                }
+                pad += 1;
+                0
+            }
+            _ => return None, // 空白、换行、其它字符一律拒绝
+        };
+        if pad > 0 && b != b'=' {
+            return None; // padding 之后还有数据
+        }
+        acc = (acc << 6) | u32::from(v);
+        if (i + 1) % 4 == 0 {
+            out.push((acc >> 16) as u8);
+            if pad < 2 {
+                out.push((acc >> 8) as u8);
+            }
+            if pad < 1 {
+                out.push(acc as u8);
+            }
+            acc = 0;
+        }
+    }
+
+    if pad > 2 {
+        return None;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -72,5 +122,33 @@ mod tests {
         let out = encode(b"abcabc");
         assert!(!out.contains('='), "6 字节正好整除，不该有 padding");
         assert_eq!(out.len(), 8);
+    }
+
+    #[test]
+    fn decode_round_trips_every_rfc4648_vector() {
+        for s in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+            let encoded = encode(s.as_bytes());
+            assert_eq!(decode(&encoded).as_deref(), Some(s.as_bytes()), "{s}");
+        }
+    }
+
+    #[test]
+    fn decode_rejects_malformed_input() {
+        // 长度不是 4 的倍数
+        assert!(decode("Zg=").is_none());
+        assert!(decode("Zm9vY").is_none());
+        // padding 之后还有内容
+        assert!(decode("Zg==Zg==").is_none());
+        // 非法字符
+        assert!(decode("Zm9v\n").is_none(), "换行必须拒绝，不许静默忽略");
+        assert!(decode("Zm-v").is_none());
+        // padding 出现在中间
+        assert!(decode("Zg==Zm9v").is_none());
+    }
+
+    #[test]
+    fn decode_handles_full_binary_range() {
+        let data: Vec<u8> = (0u8..=255).collect();
+        assert_eq!(decode(&encode(&data)).as_deref(), Some(data.as_slice()));
     }
 }

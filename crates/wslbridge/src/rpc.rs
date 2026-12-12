@@ -104,6 +104,7 @@ fn dispatch(app: &App, method: &str, params: &Value) -> Result<Value, Box<ErrorD
         Some(Method::RouteResolve) => ops_route::handle(app, params),
         Some(Method::FsRead) => ops_fs::read(app, params),
         Some(Method::FsList) => ops_fs::list(app, params),
+        Some(Method::FsWrite) => ops_fs_write::write(app, params),
         // 不存在的 method 与「还没实现」都走这条，`method_not_found` 内部用
         // `reason` 区分两者，并把收到的原字符串放进 `detail.field`。
         _ => Err(Box::new(proto::method_not_found(method))),

@@ -66,13 +66,19 @@ impl Method {
 
     /// 本构建**真的实现**了哪些 method。
     ///
-    /// M1-T1 段：`hello` / `exec` / `route.resolve` / `fs.read` / `fs.list`。
-    /// `fs.write` 与 `session.*` 仍未实现——未实现的一律按未知处理（回 `METHOD_NOT_FOUND`），
-    /// **不许假成功**。
+    /// M1-T1c 段：`hello` / `exec` / `route.resolve` / `fs.read` / `fs.list` / `fs.write`。
+    /// 其中 `fs.write` **只支持 `atomic` 模式**——`stream` 模式会明确回 `UNSUPPORTED`，
+    /// 不会出现在能力清单里（能力清单只到 op 粒度，模式粒度写在 04 §2.4）。
+    /// `session.*` 仍未实现——未实现的一律按未知处理（回 `METHOD_NOT_FOUND`），**不许假成功**。
     pub fn implemented(self) -> bool {
         matches!(
             self,
-            Method::Hello | Method::Exec | Method::RouteResolve | Method::FsRead | Method::FsList
+            Method::Hello
+                | Method::Exec
+                | Method::RouteResolve
+                | Method::FsRead
+                | Method::FsList
+                | Method::FsWrite
         )
     }
 
@@ -142,11 +148,18 @@ mod tests {
             .collect();
         assert_eq!(
             listed,
-            vec!["exec", "route.resolve", "fs.read", "fs.list"],
-            "hello.capabilities 必须正好是这四个"
+            vec![
+                "exec",
+                "route.resolve",
+                "fs.read",
+                "fs.list",
+                "fs.write"
+            ],
+            "hello.capabilities 必须正好是这五个"
         );
-        // fs.write 是业务 op 但还没实现 → 不许出现在能力清单里
-        assert!(Method::FsWrite.is_business_op() && !Method::FsWrite.implemented());
+        // session.* 还是未实现 → 不许出现在能力清单里
+        assert!(!Method::SessionOpen.is_business_op());
+        assert!(!Method::SessionOpen.implemented());
     }
 
     #[test]

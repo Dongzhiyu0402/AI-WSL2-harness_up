@@ -48,7 +48,7 @@ pub use bwrap::{
 };
 pub use collect::Collected;
 pub use exec::{exec, ExecRequest};
-pub use open::{open_ro, verify_no_symlink_chain, OpenedRead};
+pub use open::{etag_of, open_ro, verify_no_symlink_chain, OpenedRead};
 pub use path::{classify, lex_normalize, starts_with_components, AllowList, Plane, Route};
 pub use rlimit::{effective_argv_total, read_rlimit_stack};
 pub use selfcheck::f2_hard_switch;

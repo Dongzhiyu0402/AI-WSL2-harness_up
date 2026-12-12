@@ -43,6 +43,16 @@ pub struct OpenedRead {
     pub path: PathBuf,
 }
 
+/// etag 的**唯一**格式：`<size>:<mtime_ns>:<inode>`。
+///
+/// `fs.read` 与 `fs.write` 共用这一份——两处各写一遍，迟早在某次改动里只剩一处被更新，
+/// 症状是"读到的 etag 写回去永远 mismatch"，而两边代码看起来都对。
+pub fn etag_of(meta: &std::fs::Metadata) -> String {
+    let ns = std::os::unix::fs::MetadataExt::mtime(meta) * 1_000_000_000
+        + std::os::unix::fs::MetadataExt::mtime_nsec(meta);
+    format!("{}:{}:{}", meta.len(), ns, std::os::unix::fs::MetadataExt::ino(meta))
+}
+
 /// 只读打开一个**必须已在 allowlist 内**的普通文件。
 ///
 /// 顺序不能变：先 allowlist 再打开。反过来的话，一次越权路径的 `open` 已经发生了，

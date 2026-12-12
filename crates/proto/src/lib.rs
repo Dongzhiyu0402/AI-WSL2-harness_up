@@ -24,6 +24,7 @@ pub use method::{method_not_found, Method};
 pub use ops::exec::{ExecParams, ExecResult, ExecSandbox, PayloadEncoding};
 pub use ops::fs_list::{FsEntry, FsListParams, FsListResult};
 pub use ops::fs_read::{FsReadParams, FsReadResult};
+pub use ops::fs_write::{FsWriteParams, FsWriteResult, WriteMode};
 pub use ops::route::{RouteResolveParams, RouteResolveResult};
 pub use ops::hello::{
     Assertions, BackendInfo, BwrapInfo, DistroInfo, HelloParams, HelloResult, LimitsInfo,

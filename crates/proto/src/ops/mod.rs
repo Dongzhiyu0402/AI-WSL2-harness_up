@@ -1,10 +1,12 @@
-//! op 类型集合。M1-T0 只有 `hello` 与 `exec` 两个。
+//! op 类型集合。M1-T1c 已实现 `hello` / `exec` / `route.resolve` / `fs.read` /
+//! `fs.list` / `fs.write`（后者只支持 atomic 模式，见 `fs_write.rs`）。
 //!
 //! 不为未实现的 op 预先建文件——空壳会诱使人在里面写错位置的代码（08 §3）。
 
 pub mod exec;
 pub mod fs_list;
 pub mod fs_read;
+pub mod fs_write;
 pub mod hello;
 pub mod route;
 

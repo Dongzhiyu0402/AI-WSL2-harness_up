@@ -1,10 +1,7 @@
-//! `fs.read` / `fs.list`（04 §2.3 / §2.5）。
+//! `fs.read` / `fs.list`（04 §2.3 / §2.5）；`fs.write` 在 `ops_fs_write.rs`。
 //!
-//! **`fs.*` 不经 bwrap**：它由后端进程以自己的身份直接执行，隔离完全靠
-//! policy allowlist + `O_NOFOLLOW`/`openat2`（04 §5.2 的"关键架构事实"）。
-//! 因此这里每一处都要自己把关，不能指望沙箱兜底。
-//!
-//! `fs.write` 不在本段范围（需要 temp + rename + expect_etag，单独一段做）。
+//! **`fs.*` 不经 bwrap**：后端以自己的身份直接执行，隔离全靠 policy allowlist +
+//! `O_NOFOLLOW`/`openat2`（04 §5.2）。每一处都要自己把关，不能指望沙箱兜底。
 
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -13,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use execops::b64;
-use execops::open::{open_ro, verify_no_symlink_chain};
+use execops::open::{etag_of, open_ro, verify_no_symlink_chain};
 use execops::path::{classify, Plane};
 use proto::ops::fs_list::{HARD_MAX_ENTRIES, SUPPORTED_MAX_DEPTH};
 use proto::{
@@ -50,7 +47,7 @@ pub fn read(app: &App, params: &Value) -> Result<Value, Box<ErrorData>> {
 
     let size = meta.len();
     let mtime_ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
-    let etag = format!("{}:{}:{}", size, mtime_ns, meta.ino());
+    let etag = etag_of(&meta);
     let mode = meta.permissions().mode() & 0o7777;
 
     // ETag 命中：只回 etag，不下发 data（省一次 8 MiB 传输）
@@ -247,7 +244,7 @@ pub(crate) fn encode_payload(buf: &[u8], requested: &str) -> Result<(String, Str
 }
 
 /// 判定平面并拿到 distro 绝对路径；win32 平面在这里是**错误**（fs.* 只服务 distro）。
-fn distro_path(app: &App, raw: &str, cwd: Option<&str>) -> Result<PathBuf, Box<ErrorData>> {
+pub(crate) fn distro_path(app: &App, raw: &str, cwd: Option<&str>) -> Result<PathBuf, Box<ErrorData>> {
     let route = classify(raw, cwd, &app.bound_distro, &app.allow)?;
     match route.plane {
         Plane::Distro => route
@@ -264,11 +261,11 @@ fn serialize<T: serde::Serialize>(value: T) -> Result<Value, Box<ErrorData>> {
     serde_json::to_value(&value).map_err(|e| internal(format!("serialize result: {e}")))
 }
 
-fn invalid(msg: String) -> Box<ErrorData> {
+pub(crate) fn invalid(msg: String) -> Box<ErrorData> {
     Box::new(ErrorData::new(ErrorCode::InvalidParams).message(msg))
 }
 
-fn too_large(msg: String) -> Box<ErrorData> {
+pub(crate) fn too_large(msg: String) -> Box<ErrorData> {
     Box::new(
         ErrorData::new(ErrorCode::PayloadTooLarge)
             .reason(Reason::Field)
@@ -276,11 +273,11 @@ fn too_large(msg: String) -> Box<ErrorData> {
     )
 }
 
-fn unsupported(msg: impl Into<String>) -> Box<ErrorData> {
+pub(crate) fn unsupported(msg: impl Into<String>) -> Box<ErrorData> {
     Box::new(ErrorData::new(ErrorCode::Unsupported).message(msg.into()))
 }
 
-fn io_error(msg: impl Into<String>) -> Box<ErrorData> {
+pub(crate) fn io_error(msg: impl Into<String>) -> Box<ErrorData> {
     Box::new(ErrorData::new(ErrorCode::IoError).message(msg.into()))
 }
 
