@@ -28,6 +28,13 @@ pub struct EtcOverrides {
     pub masked: Vec<String>,
 }
 
+/// **覆盖当前是否真的接进 argv。**
+///
+/// 之所以要有这个常量而不是靠注释：`prepare()` 会复制文件、上层会打审计日志，
+/// 若 argv 那边没接（见 `sandbox::argv` 里的说明），日志就会**报告一个没发生的事实**——
+/// "日志说有覆盖、实际没有"比"没有日志"危险得多。
+pub const ACTIVE: bool = false;
+
 const COPIED: [&str; 2] = ["/etc/resolv.conf", "/etc/hosts"];
 const PRELOAD: &str = "/etc/ld.so.preload";
 

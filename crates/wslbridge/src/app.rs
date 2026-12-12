@@ -156,10 +156,15 @@ fn bring_up_sandbox(
     });
 
     // `/etc` 三例外（04 §4.4）：放进 Ready 只算一次。
-    // 失败不致命——没有 DNS 是"部分命令失败"，起不来是"全都失败"。
-    let etc = match execops::state_root() {
-        Ok(root) => execops::prepare_etc(&root),
-        Err(_) => execops::EtcOverrides::default(),
+    // **但只在真的接进 argv 时才做**（`execops::etc::ACTIVE`）：
+    // 复制了却不用，只会让日志报告一个没发生的事实。
+    let etc = if execops::etc::ACTIVE {
+        match execops::state_root() {
+            Ok(root) => execops::prepare_etc(&root),
+            Err(_) => execops::EtcOverrides::default(),
+        }
+    } else {
+        execops::EtcOverrides::default()
     };
     if let Some(msg) = execops::etc_describe_masked(&etc) {
         logging::line("etc_override", &msg);

@@ -67,10 +67,11 @@ else
 fi
 
 # 4.3 沙箱内应当**看不到网络**（isolated 是设计，不是故障）
-if printf '%s' "$C" | grep -qiE 'network is unreachable|Temporary failure in name resolution|No such file'; then
-  verdict "网络隔离生效（预期不可用）" "PASS（isolated）"
+# 用退出码判，不靠文本匹配：getent 失败时可能什么都不打印（实测 exit_code=2、stderr 为空）
+if printf '%s' "$C" | grep -q '"exit_code":0'; then
+  verdict "网络隔离生效（预期不可用）" "注意：getent 成功了？请核对 net 模式"
 else
-  verdict "网络隔离生效（预期不可用）" "注意：居然能解析？请核对 net 模式"
+  verdict "网络隔离生效（预期不可用）" "PASS（非 0 退出，符合 isolated）"
 fi
 
 echo
