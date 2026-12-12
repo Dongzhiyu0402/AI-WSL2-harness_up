@@ -176,8 +176,19 @@ fn bring_up_sandbox(
     if let Some(msg) = execops::etc_describe_masked(&etc) {
         logging::line("etc_override", &msg);
     }
+    // 18 条逐项日志太吵，且真正需要留痕的只有"复制了内容的那几个"（它们脱离了宿主路径）。
+    if !etc.binds.is_empty() {
+        logging::line(
+            "etc_manifest",
+            &format!("{} entries bound into sandbox /etc (tmpfs)", etc.binds.len()),
+        );
+    }
+    // 只对"复制来源不在 /etc 或 /usr 下"的那些留痕：它们脱离了宿主原路径，
+    // 是排查"为什么沙箱里的这个文件和宿主不一样"的唯一线索。
     for (host, dst) in &etc.binds {
-        logging::line("etc_override", &format!("{dst} <- {host}"));
+        if !host.starts_with("/etc/") && !host.starts_with("/usr/") {
+            logging::line("etc_copied", &format!("{dst} <- {host}"));
+        }
     }
 
     Ok(Ready {

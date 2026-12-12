@@ -120,7 +120,7 @@ powershell -ExecutionPolicy Bypass -File scripts/setup/02-m0-baseline.ps1
 - **本工具不判断被执行内容本身是否安全**；沙箱的作用是限制它能碰到什么，不是审查它做了什么。经 Windows 侧写入发行版的脚本，在沙箱内会被照常执行——这一点不隐瞒，也不打算靠拦截解决。
 - **K14 已修（2026-12-12）**：`/etc` 不再是"整目录 ro-bind"，改为 **`--tmpfs /etc` + 逐项只读 bind**（清单见 `execops::etc::CURATED`，18 项，每项注明谁会读它）。单项规则：`canonicalize` 后目标落在 `/mnt`、`/run` 下就**复制内容**再 bind，否则 bind 解析后的真实路径——所以宿主那个指向 `/mnt/wsl/resolv.conf` 的悬空链接不会再进沙箱。
   **实测**：`--net shared` 下 `getent hosts example.com` 返回地址，`/etc/resolv.conf` 在沙箱内 200 字节可读。
-  **代价**：每次 exec 多 18 个 mount（约 0.3ms，已用 bench 复核）；清单漏项会让某个工具以奇怪方式失败，所以每条都写了用途。
+  **代价（实测，不是估算）**：每次 exec 多 18 个 mount，**p50 从 2.507ms → 3.918ms（+1.411ms，每项约 78µs）**。判据仍全过（余量 6.4 倍），但这个数字必须按新的报，不能继续引用 2.5ms。清单漏项会让某个工具以奇怪方式失败，所以每条都写了用途。
 - **K17 已实现（优化项）**：`--net shared` 可用（`--share-net`），默认仍是 `isolated`。收紧后的表述：**默认可执行但不能联网；要装依赖必须显式 `--net shared`**。
 - 已知残留风险（详见 `docs/04` §4.7）：默认允许 `$HOME` 读写（否则第一天不可用），未列入 deny 的凭据仍可读；MVP 不上 seccomp，挡不住定向 syscall 逃逸。多租户共享后端前必须改配置。
 
