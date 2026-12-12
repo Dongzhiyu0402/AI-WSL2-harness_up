@@ -64,6 +64,7 @@
 | D47 | 沙箱内「命令不存在」的语义 | 实测：`definitely-not-a-command` 返回 `exit_code:1` + stderr `bwrap: execvp ... No such file or directory`，**不是** `SPAWN_FAILED`、也不是 shell 的 127。**这是对的**：spawn（bwrap）成功，失败的是沙箱内那条命令，按 D16/§2.7 属「结果」不是「后端产不出结果」。→ 调用方只能靠 `exit_code` + stderr 判断；此语义须写入 04 §2.2，且测试侧的断言要照此改（我原脚本断言「未知命令必须报 error」，是错的） | 实测发现；我裁，并认自己判据错误 |
 
 | D48 | `/etc` 三例外：**启动时快照 + 逐文件 ro-bind 覆盖**（替代 K14 的"SANDBOX 内 DNS 全废"） | 04 §4.4 落地：`resolv.conf` / `hosts` 若为指向 `/mnt`、`/run` 的符号链接 → 复制内容到 `<state_root>/etc-overrides/` 再 `--ro-bind` 到原位；`ld.so.preload` 存在且非空 → 空文件覆盖 + 审计日志。**判据用 `symlink_metadata` + `read_link`，不用 `exists()`**——后者会跟着链接走，宿主侧能看到 `/mnt`，于是漏掉这个例外。覆盖在**启动时算一次**存进 `Ready`，不进 2.5ms 的 exec 热路径。**代价：VPN 切换或改 `/etc/resolv.conf` 后需重启后端**（写进 README，不藏着）。覆盖 argv 由 `sandbox::build_argv_full_with_etc` 注入，**位置必须在 `--ro-bind /etc /etc` 之后**，否则被整目录 bind 盖掉 | 我实现；契约依据 04 §4.4 |
+| D49 | 网络按 `--net isolated|shared` 放开；`/etc` 改 **tmpfs + 逐项 bind** | A 方案落地（用户 2026-12-12 选定）。**两件必须同时做**：只放开网络而不修 `/etc`，宿主那个指向 `/mnt` 的 `resolv.conf` 仍是悬空链接，DNS 照样死。① 网络：`--net shared` → `--share-net`，默认 `isolated`（安全默认值错了可以放松，反过来不行）；拼错**必须报错**，否则会静默放开或静默不放开；`shared` 写 `net_shared` 审计。② `/etc`：`--tmpfs /etc` + `CURATED` 清单逐项只读 bind；单项规则 `canonicalize` 后目标在 `/mnt`、`/run` → 复制内容，否则 bind 真实路径；`ld.so.preload` 不 bind 即屏蔽；清单为空时**自动回退整目录 bind**（宁可 resolv.conf 悬空，也不能 /etc 空着）。**实测**：`--net shared` 下 `getent hosts example.com` 返回地址 | 我实现；用户选 A |
 ## 待决策（等用户拍板，每条带推荐项）
 
 | 编号 | 问题 | 选项 | 推荐 | 不定的后果 |

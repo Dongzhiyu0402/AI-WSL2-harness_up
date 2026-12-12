@@ -24,7 +24,9 @@ send() { printf '%s\n' "$2" | "$BIN" --stdio $1 2>&1; }
 echo "binary = $BIN"
 echo "built  = $(stat -c '%y' "$BIN")"
 
-RESOLV='{"jsonrpc":"2.0","id":1,"method":"exec","params":{"argv":["sh","-c","head -3 /etc/resolv.conf; echo ---; wc -c < /etc/resolv.conf"]}}'
+# head -3 会截在 WSL 的注释里，看不到 nameserver —— 直接把全文打出来，
+# 并单独打一份字节数：判据是"非空 + 含 nameserver"。
+RESOLV='{"jsonrpc":"2.0","id":1,"method":"exec","params":{"argv":["sh","-c","cat /etc/resolv.conf; echo ---; wc -c < /etc/resolv.conf"]}}'
 DNS='{"jsonrpc":"2.0","id":2,"method":"exec","params":{"argv":["getent","hosts","example.com"]}}'
 
 line "A 默认 isolated：resolv.conf 应可读，网络应不可用"
@@ -42,7 +44,7 @@ line "判定"
 verdict() { printf '  %-34s %s\n' "$1" "$2"; }
 
 # A1/B1：resolv.conf 在沙箱内可读（内容里有 nameserver 之类）
-if printf '%s' "$A1" | grep -qiE 'nameserver|search|options'; then
+if printf '%s' "$A1" | grep -qi 'nameserver'; then
   verdict "A resolv.conf 可读（isolated）" "PASS"
 else
   verdict "A resolv.conf 可读（isolated）" "FAIL（/etc 清单没进沙箱）"
@@ -56,7 +58,7 @@ else
 fi
 
 # B1：shared 下 resolv.conf 仍可读
-if printf '%s' "$B1" | grep -qiE 'nameserver|search|options'; then
+if printf '%s' "$B1" | grep -qi 'nameserver'; then
   verdict "B resolv.conf 可读（shared）" "PASS"
 else
   verdict "B resolv.conf 可读（shared）" "FAIL"
