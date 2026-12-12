@@ -146,17 +146,14 @@ mod tests {
             .filter(|m| m.is_business_op() && m.implemented())
             .map(|m| m.as_str())
             .collect();
-        assert_eq!(
-            listed,
-            vec![
-                "exec",
-                "route.resolve",
-                "fs.read",
-                "fs.list",
-                "fs.write"
-            ],
-            "hello.capabilities 必须正好是这五个"
-        );
+        // **顺序不构成契约**：清单顺序由 `Method::ALL` 的声明顺序决定，
+        // 把它钉死在测试里，只会让"调整枚举顺序"这种无害改动变红。
+        // 要钉的是**集合**：多一个（实现了没登记）或少一个（登记了没实现）都必须红。
+        let mut got = listed.clone();
+        got.sort_unstable();
+        let mut want = vec!["exec", "route.resolve", "fs.read", "fs.list", "fs.write"];
+        want.sort_unstable();
+        assert_eq!(got, want, "hello.capabilities 的集合必须正好是这五个");
         // session.* 还是未实现 → 不许出现在能力清单里
         assert!(!Method::SessionOpen.is_business_op());
         assert!(!Method::SessionOpen.implemented());
@@ -180,12 +177,14 @@ mod tests {
                     | Method::RouteResolve
                     | Method::FsRead
                     | Method::FsList
+                    | Method::FsWrite
             );
             assert_eq!(m.implemented(), expected, "{}", m.as_str());
         }
-        // 明确写死这两个"仍未实现"，避免哪天顺手加上
-        assert!(!Method::FsWrite.implemented(), "fs.write 不在本段范围");
+        // 明确写死"仍未实现"的那些，避免哪天顺手把它们标成已实现
+        assert!(!Method::SessionOpen.is_business_op());
         assert!(!Method::SessionOpen.implemented(), "session.* 仍未实现");
+        assert!(!Method::Ping.implemented(), "ping 仍未实现");
     }
 
     #[test]
