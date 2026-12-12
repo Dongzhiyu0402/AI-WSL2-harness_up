@@ -17,7 +17,7 @@ use proto::envelope::{self, Frame};
 use proto::{ErrorCode, ErrorData, Method, Reason};
 
 use crate::app::App;
-use crate::{ops_exec, ops_fs, ops_hello, ops_route};
+use crate::{ops_exec, ops_fs, ops_fs_write, ops_hello, ops_route};
 
 /// 一次读帧的结果。`TooLarge` 是**独立的一种**，不是错误：
 /// 它要回一个 `PAYLOAD_TOO_LARGE` 然后继续服务。
