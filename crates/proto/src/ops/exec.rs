@@ -155,6 +155,7 @@ mod tests {
             timeout_ms: Some(120_000),
             max_output_bytes: Some(1_048_576),
             shell: false,
+            mounts: None,
             exec_class: Some("io_bulk".into()),
         };
         let s = serde_json::to_string(&p).expect("serialize");

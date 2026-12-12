@@ -37,6 +37,7 @@ pub fn f2_hard_switch(
         timeout_ms: Some(10_000),
         max_output_bytes: Some(8192),
         shell: false,
+        mounts: None,
         exec_class: None,
     };
 
