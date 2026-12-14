@@ -10,10 +10,10 @@
 #   B 给 mounts + --net shared → cargo fetch 退出 0，且 Cargo.lock 与 registry 缓存出现
 #
 # 用法：
-#   wsl -d Ubuntu-24.04 -- bash /mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge/scripts/perf/verify-cargo-fetch.sh
+#   wsl -d Ubuntu-24.04 -- bash <仓库路径>/scripts/perf/verify-cargo-fetch.sh
 
 set -uo pipefail
-REPO="/mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="$REPO/target/release/wslbridge"
 PROJ="$HOME/.cache/wslbridge/scratch/fetchproj"
 CARGO_BIN="$HOME/.cargo/bin/cargo"

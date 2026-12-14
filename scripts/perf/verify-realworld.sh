@@ -17,10 +17,10 @@
 #        是"工具链缓存不在 allowlist 内"的直接后果，脚本会如实报出来。
 #
 # 用法：
-#   wsl -d Ubuntu-24.04 -- bash /mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge/scripts/perf/verify-realworld.sh
+#   wsl -d Ubuntu-24.04 -- bash <仓库路径>/scripts/perf/verify-realworld.sh
 
 set -uo pipefail
-REPO="/mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="$REPO/target/release/wslbridge"
 WORK="$HOME/.cache/wslbridge/scratch/realworld"
 line() { printf '\n===== %s =====\n' "$*"; }

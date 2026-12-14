@@ -11,10 +11,10 @@
 #   但这个解释必须用「沙箱内建文件、宿主看属主」来验证——不能靠推理。
 #
 # 用法：
-#   wsl -d Ubuntu-24.04 -- bash /mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge/scripts/perf/verify-t0b.sh
+#   wsl -d Ubuntu-24.04 -- bash <仓库路径>/scripts/perf/verify-t0b.sh
 
 set -uo pipefail
-REPO="/mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="$REPO/target/release/wslbridge"
 SCRATCH="$HOME/.cache/wslbridge/scratch/manual-check"
 line() { printf '\n===== %s =====\n' "$*"; }

@@ -12,10 +12,10 @@
 #   C --net share（拼错）      → 预期：启动即报错，**不许静默当默认**
 #
 # 用法：
-#   wsl -d Ubuntu-24.04 -- bash /mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge/scripts/perf/verify-net-dns.sh
+#   wsl -d Ubuntu-24.04 -- bash <仓库路径>/scripts/perf/verify-net-dns.sh
 
 set -uo pipefail
-REPO="/mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="$REPO/target/release/wslbridge"
 line() { printf '\n===== %s =====\n' "$*"; }
 send() { printf '%s\n' "$2" | "$BIN" --stdio $1 2>&1; }

@@ -5,10 +5,10 @@
 # 而团队里多数人不在发行版里。所以把"要执行什么、期望看到什么、失败时看哪里"写死在一处。
 #
 # 用法（在发行版内）：
-#   bash /mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge/scripts/dev/build.sh
+#   bash <仓库路径>/scripts/dev/build.sh
 #
 # 用法（在 Windows 侧，一步到位）：
-#   powershell -Command "wsl.exe -d Ubuntu-24.04 -- bash -lc 'cd /mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge && bash scripts/dev/build.sh'"
+#   powershell -Command "wsl.exe -d Ubuntu-24.04 -- bash -lc 'cd <仓库路径> && bash scripts/dev/build.sh'"
 
 set -euo pipefail
 

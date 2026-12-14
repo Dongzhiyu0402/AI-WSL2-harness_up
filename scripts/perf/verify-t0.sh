@@ -7,13 +7,13 @@
 #   所以这里绕开 bench，直接用协议跑三条对照实验。
 #
 # 用法（在 Windows 侧，纯 ASCII 路径，无嵌套引号）：
-#   wsl -d Ubuntu-24.04 -- bash /mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge/scripts/perf/verify-t0.sh
+#   wsl -d Ubuntu-24.04 -- bash <仓库路径>/scripts/perf/verify-t0.sh
 #
 # 会打印四段：A 沙箱身份 / B 计时是否随工作量 / C 非 0 退出 / D 判定汇总。
 # 全部原始输出照抄回来即可，不要润色。
 
 set -uo pipefail
-REPO="/mnt/c/Users/20713/WorkBuddy/2026-12-05-14-05-48/wslbridge"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="$REPO/target/release/wslbridge"
 
 line() { printf '\n===== %s =====\n' "$*"; }

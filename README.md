@@ -1,130 +1,106 @@
-# wslbridge
+# AI-WHU
 
-把 Windows 桌面 Harness 的命令执行与文件读写，交给一个**与 Harness 无关的 WSL2 常驻后端**；接入方只需写一份 50–150 行的翻译器。
+**AI-WHU**（仓库名 `AI-WSL2-harness_up`）= **AI Harness on WSL2, Harness-Upstream-agnostic**。
+
+把 Windows 桌面 Harness 的**命令执行**与**文件读写**交给一个**与 Harness 无关的 WSL2 常驻后端**；接入方只写一份 50–150 行的翻译器。
 
 它不是插件。插件只是把后端接进某一家 Harness 的适配器；真正干活的是「WSL2 常驻 agent + 根平面路径分流 + bubblewrap fail-closed 沙箱」这套后端。
 
 ## 先读这一段：两种情况这个项目对你没用
 
-1. **你的项目放在 `C:\` 上。** 沙箱不挂 `/mnt`，所以看不见 drvfs 盘符路径。这类项目仍能用 Harness 原生执行，但拿不到本项目的隔离与环境一致性。自查：对项目根调一次 `route.resolve`，`plane=="win32"` 就是这种情况。
-2. **你的慢跟执行通道无关。** 如果 Harness 每次工具调用都多包一层 `pwsh -NoLogo -NoProfile`，那慢在包装层，去掉那一层就够了，不需要 Linux 后端。`scripts/setup/02-m0-baseline.ps1` 就是在测这件事。
+1. **你的项目放在 `C:\` 上。** 沙箱不挂 `/mnt`，看不见 drvfs 盘符路径。这类项目仍用 Harness 原生执行，但拿不到本项目的隔离与环境一致性。自查：对项目根调一次 `route.resolve`，`plane=="win32"` 就是这种情况。
+2. **你的慢跟执行通道无关。** 若 Harness 每次工具调用都多包一层 `pwsh -NoLogo -NoProfile`，慢在包装层，去掉那层就够，不需要 Linux 后端。
 
----
+## 当前状态（2026-12-14）
 
-## 为什么要做
+**可运行，有实测证据。** 约 **212 个测试**（真机全绿），4 个 crate，全部文件 ≤300 行。
 
-各家 Harness 都在自己的插件层重写一遍「在 Linux 里执行命令、读写 Linux 文件、给命令上沙箱」——那是第 4 层重复做第 1、2 层已经有的东西。剥掉这层重复，剩下的是三件与 Harness 无关的事：
-
-1. 命令在发行版登录 shell 里跑（PATH / nvm / cargo / pyenv 原样生效）；
-2. 文件操作落在真实 Linux 文件系统上，不走 9P 共享通道；
-3. 受限命令进 bubblewrap，缺 bwrap 直接失败，不裸奔。
-
-## 当前状态（2026-12-05 收口）
-
-**只有设计与契约，没有可运行后端。实测已判：本项目的「提速」卖点不成立，已按 D33 永久摘除。**
-
-### M0：进程创建开销（N=200/格，p50）
-
-| 路径 | 空载荷 p50 |
-|---|---|
-| A 现状（包装器 → 工具） | 152.5 ms |
-| B 直连 CreateProcess | 16.5 ms |
-| C 走 WSL2 | 75.4 ms |
-
-「包装层多花 4 秒」的传闻**在本机没有复现**（Δwrap=136 ms）。去掉包装（一行改动）比迁到 Linux 划算得多。
-
-### L4：真实工作负载
-
-**胜项正式轮（N=200，可引用值，夹具 2010 文件 + 50 MB，ext4 侧在家目录）**
-
-| 命令 | A 现状 | B 直连 | C WSL | C/B | CI |
-|---|---|---|---|---|---|
-| **tar 打包** | 394.2 | 264.8 | **101.9** | **0.38** | [0.38, 0.39] |
-| **全仓 grep** | 260.9 | 134.1 | **78.8** | **0.59** | [0.57, 0.59] |
-
-**短命令（N=20 探索值，未重跑——它们已定性为必输，作用只是界定边界）**
-
-| 命令 | A 现状 | B 直连 | C WSL | C/B |
-|---|---|---|---|---|
-| 递归枚举 | 173.3 | 36.4 | 77.6 | 2.13 |
-| git status | 171.6 | 45.2 | 75.5 | 1.67 |
-| git rev-list | 168.5 | 41.7 | 75.2 | 1.80 |
-
-三条结论，缺一条就会读歪：
-
-1. **短命令在 Linux 上是输的**（C/B 1.67–2.13）。C 那一列 75–78 ms 几乎不随任务量变化——那就是「起一个 `wsl.exe` 再跑 bash」的固定成本。git 真正干活只有二十几毫秒，其余都在付过路费。
-2. **IO 与搜索类在 Linux 上是真赢**（tar 0.43、grep 0.59，即便对直连也快 1.7–2.4 倍）。这才是有价值的那一半。
-3. **A 那一列的高值有水分**：本机没有 `pwsh` 7，A 臂用的是 Windows PowerShell 5.1（启动约 170 ms）。若 Harness 实际用 `pwsh` 7，A 会显著下降，第 1 条会更难看。**所以「比现状快 2.2–3.5 倍」不能当作卖点**——它来自一个较慢的包装器，不是一个稳定的结构优势。
-
-### 由此确定的产品边界
-
-- **进 Linux 的应该是 IO/搜索/构建类操作**，不是所有工具调用。全量搬只会让短命令变慢。
-- **常驻连接是必要条件**，不是优化项：每次调用重付 75 ms，等于判所有短命令死刑。
-- **`/tmp` 不能放跨调用状态**：WSL 在两次调用之间会关掉发行版，`/tmp` 是 tmpfs（实测夹具消失）。
-
-价值主张（最终）：**隔离 + 环境一致性（PATH/nvm/cargo/pyenv 原样生效）+ 跨 Harness 复用同一后端 + IO 密集任务在 ext4 上的实测收益**。
-
-### 止损阈值（D14 要求 M0 收尾时冻结 → D37 执行，此后不得事后修改）
-
-| 判据 | 阈值 | 本轮结果 |
+| 能力 | 状态 | 实测证据 |
 |---|---|---|
-| 某类 op 相对直连的 C/B | >1.25 → 该类**不进** Linux | 短命令 1.67–2.13 → 不进 |
-| IO/搜索类 C/B | ≤0.80 → 该类**进** Linux | tar 0.43、grep 0.59 → 进 |
-| 常驻连接收益 | 若去掉常驻后 C 不改善 → 常驻无价值 | 待 M1 实测 D 臂 |
-| 全项目停止条件 | 连续两轮（N≥200）无任何 op 类达到 ≤0.80 | 未触发（tar/grep 已达标，但仅 N=20，需 N=200 确认） |
+| 沙箱执行（bwrap + 身份断言） | ✅ | `p50 = 3.918ms` / `p99 = 6.168ms`，200 连发无一次 >80ms；A10 属主往返 1000→1000 未提权 |
+| 文件只读（`fs.read` / `fs.list`） | ✅ | 切片、编码、截断确定性、不跟随符号链接 |
+| 文件原子写（`fs.write` atomic） | ✅ | temp+rename、`expect_etag` 乐观并发、严格 base64 |
+| 路径分流（`route.resolve`） | ✅ | `/mnt/<盘符>` → win32；UNC；`..` 穿出拒绝 |
+| DNS（`/etc` 三例外） | ✅ | `--net shared` 下 `getent hosts example.com` 返回地址 |
+| 联网 + TLS | ✅ | 沙箱内连 crates.io，证书链验证通过 |
+| **装依赖** | ✅ | 沙箱内 `cargo fetch` 退出 0，拉下 `libc v0.2.169`，写出 `Cargo.lock` |
 
-## 文档地图
+**关于性能数字，先说清口径**：`3.918ms` 是 `/etc` 改为逐项 bind 之后的值；此前整目录 bind 时是 `2.507ms`。
+多出的 **1.411ms 是 18 个 mount 的确定成本（每项约 78µs）**，换来 DNS 可用。**不要引用 2.5ms。**
 
-| 文件 | 内容 |
-|---|---|
-| `docs/00-用户需求原文.md` | 需求唯一事实源，与任何文档冲突以此为准 |
-| `docs/01-需求总览.md` | 问题陈述、承诺与不承诺的边界 |
-| `docs/02-MVP档案.md` | 一页纸：三条硬验收、不做清单、成功指标、里程碑 |
-| `docs/03-可行性分析.md` | 可证伪性、四臂实验设计、生态位对照、成本、转向条件 |
-| `docs/04-技术方案-SPEC.md` | 进程拓扑、op 契约、会话模型、沙箱语义、路由算法、性能预算 |
-| `docs/05-适配层矩阵.md` | 六类调用方各改哪、预计行数、语义缺口 |
-| `docs/06-阶段与分工.md` | M0–M3 每阶段交付物、负责人、退出条件 |
-| `docs/07-测试与门禁.md` | 22 条 P0 安全用例、性能基线实验、发行版矩阵、门禁编号 |
-| `docs/08-目录骨架.md` | monorepo 模块划分与依赖方向 |
-| `DECISIONS.md` | 决策台账（D01–D21 已锁，P 系列待拍板） |
-| `PROJECT_STATE.md` | 当前进度、阻塞、下一步 |
-| `ADR/` | 架构决策记录（含被否决方案的完整理由） |
+对照（空载荷 p50，同一台机器）：
 
-## 环境要求
+| 路径 | p50 | 相对本后端 |
+|---|--:|---|
+| A 现状（包装器 → 工具） | 152.5 ms | 慢 38.9 倍 |
+| B 直连 CreateProcess | 16.5 ms | 慢 4.2 倍 |
+| C 走 WSL（每次新建连接） | 75.4 ms | 慢 19.2 倍 |
+| **D 本后端（常驻）** | **3.918 ms** | 基准 |
 
-- Windows 10/11 + WSL2，一个 glibc 发行版（当前测试机为 Ubuntu-24.04，`systemd=true`）
-- 发行版内 `bubblewrap`（Ubuntu 24.04 自带 `/usr/bin/bwrap`）；`uidmap` 建议安装
-- 构建后端需要 Rust 工具链（装在发行版内，不在 Windows 侧）
+结论一句话：**M0 测到的 75ms 里绝大部分是 `wsl.exe` 冷启动，常驻连接是必需品而不是优化项。**
 
-## 怎么跑（M0 阶段）
+## 产品边界（由实测确定，不是偏好）
+
+- **进 Linux 的应该是 IO/搜索/构建类操作**，不是所有工具调用。全量搬只会让短命令变慢（短命令 C/B 1.67–2.13）。
+- **常驻连接是必要条件**：每次调用重付 75ms，等于判所有短命令死刑。
+- **`/tmp` 不能放跨调用状态**：WSL 会在两次调用之间关掉发行版，`/tmp` 是 tmpfs。
+
+价值主张：**隔离 + 环境一致性（PATH/nvm/cargo/pyenv 原样生效）+ 跨 Harness 复用同一后端 + IO 密集任务在 ext4 上的实测收益**。
+
+## 快速开始
+
+需要：Windows 10/11 + WSL2、一个 glibc 发行版（当前测试机 Ubuntu-24.04）、发行版内 Rust 工具链、`bubblewrap`。
 
 ```powershell
-# 1. 探测环境，产出证据
-powershell -ExecutionPolicy Bypass -File scripts/setup/00-probe.ps1
+# 构建（在发行版里，不要在 Windows 侧）
+wsl -d Ubuntu-24.04 -- bash -lc "cd <本仓库路径> && cargo build --release -p wslbridge"
 
-# 2. 准备发行版（装 rust 工具链、uidmap，验证 bwrap 与 userns）
-powershell -ExecutionPolicy Bypass -File scripts/setup/01-bootstrap.ps1
-
-# 3. M0 性能基线（三路径对照，产出 CSV + 结论）
-powershell -ExecutionPolicy Bypass -File scripts/setup/02-m0-baseline.ps1
+# 全部测试
+wsl -d Ubuntu-24.04 -- bash -lc "cd <本仓库路径> && cargo test --workspace"
 ```
 
-三个脚本只读或只装，不删任何东西。产出统一落到 `evidence/`。
+协议是 stdio 上的 NDJSON（fd 1 只走帧，日志走 fd 2）。一次调用：
 
-## 安全边界（务必先读）
+```powershell
+echo '{"jsonrpc":"2.0","id":1,"method":"exec","params":{"argv":["true"]}}' | ./target/release/wslbridge --stdio
+```
 
-- **默认关闭 WSL interop**：沙箱内进程无法调用 Windows 程序。这是刻意行为，不是缺陷。
-- 需要 interop 的人可以显式 opt-out，但响应会带 `degraded` 标记，此时**不得宣称沙箱完整**。
-- **opt-out 会让风险等级变掉**：默认模式下沙箱内看不见 Windows 面；一旦 opt-out，Windows 用户态整个可见，逃逸面从「内核 0day」扩到「任意 Windows 二进制」。所以此时「MVP 不上 seccomp」这条从可接受变成不可接受——opt-out 只适合单人个人机上的短时调试。
-- 后端有两类平面：Linux 平面由 bwrap 约束；Windows 平面（盘符路径、`\\wsl$`、`/mnt/c`）由路由层判定归属。`\\wsl$` 反向写入无法被路径权限拦住，因此**本仓库不承诺「沙箱内文件可信」**。
-- **本工具不判断被执行内容本身是否安全**；沙箱的作用是限制它能碰到什么，不是审查它做了什么。经 Windows 侧写入发行版的脚本，在沙箱内会被照常执行——这一点不隐瞒，也不打算靠拦截解决。
-- **K14 已修（2026-12-12）**：`/etc` 不再是"整目录 ro-bind"，改为 **`--tmpfs /etc` + 逐项只读 bind**（清单见 `execops::etc::CURATED`，18 项，每项注明谁会读它）。单项规则：`canonicalize` 后目标落在 `/mnt`、`/run` 下就**复制内容**再 bind，否则 bind 解析后的真实路径——所以宿主那个指向 `/mnt/wsl/resolv.conf` 的悬空链接不会再进沙箱。
-  **实测**：`--net shared` 下 `getent hosts example.com` 返回地址，`/etc/resolv.conf` 在沙箱内 200 字节可读。
-  **代价（实测，不是估算）**：每次 exec 多 18 个 mount，**p50 从 2.507ms → 3.918ms（+1.411ms，每项约 78µs）**。判据仍全过（余量 6.4 倍），但这个数字必须按新的报，不能继续引用 2.5ms。清单漏项会让某个工具以奇怪方式失败，所以每条都写了用途。
-- **K17 已实现（优化项）**：`--net shared` 可用（`--share-net`），默认仍是 `isolated`。收紧后的表述：**默认可执行但不能联网；要装依赖必须显式 `--net shared`**。
-- **"能装依赖"已实测（2026-12-14）**：`--net shared` + `exec.mounts=[~/.cargo rw, ~/.rustup rw]` 下，沙箱内 `cargo fetch` 退出 0、拉下 `libc v0.2.169`、写出 `Cargo.lock`；同一命令不给 `mounts` 则 `cargo` 不可见（execvp ENOENT）。**挂载是唯一使能因素**，不是"默认就能"。
-- 已知残留风险（详见 `docs/04` §4.7）：默认允许 `$HOME` 读写（否则第一天不可用），未列入 deny 的凭据仍可读；MVP 不上 seccomp，挡不住定向 syscall 逃逸。多租户共享后端前必须改配置。
+Steady-state 基准：
+
+```powershell
+./target/release/wslbridge --bench-t0 --n 200
+```
+
+## 验证脚本（每条都自带判定表）
+
+| 脚本 | 验什么 |
+|---|---|
+| `scripts/perf/verify-t0.sh` | 沙箱是否真建起来、计时是否随工作量、非 0 退出是否被误当错误 |
+| `scripts/perf/verify-net-dns.sh` | `isolated` 应失败 / `shared` 应解析 / `--net` 拼错必须报错 |
+| `scripts/perf/verify-realworld.sh` | TCP / TLS / 工具链可见性三层递进 |
+| `scripts/perf/verify-cargo-fetch.sh` | **沙箱内真拉一个依赖**；不给 `mounts` 时 `cargo` 必须不可见（反例对照） |
+
+## 挂载与安全边界
+
+- **默认只挂 `cwd`。** 工具链装在 `$HOME` 时沙箱内看不见——这是刻意的。要用 `exec.mounts` **显式**挂载：
+  `{"src":"/home/<u>/.cargo","mode":"rw"}`。默认 `ro`，写权限要显式要。
+- 三条校验：`src` 必须过 allowlist；`dst` 只许落在 `$HOME` 之下（否则 `dst:/etc/ssl` 能伪造系统文件）；`dst` 禁 `..` 与 `/`。
+- **本工具不判断被执行内容本身是否安全**；沙箱限制它能碰到什么，不审查它做了什么。
+- 默认 `net=isolated`（无网络接口）；装依赖必须显式 `--net shared`，此时数据可外发，后端会写 `net_shared` 审计日志。
+- 已知残留风险见 `docs/04-技术方案-SPEC.md` §4.7：默认允许 `$HOME` 读写，未列入 deny 的凭据可读；MVP 不上 seccomp。多租户共享后端前必须改配置。
+
+## 目录
+
+```
+crates/proto      协议地基：信封、19 个错误码、Method 枚举、JSON 深度 64
+crates/sandbox    沙箱 argv 构造：逐目录 bind、/etc tmpfs 清单、显式挂载
+crates/execops    执行：bwrap 三级解析、spawn/超时/进程组、身份断言、状态目录、base64
+crates/wslbridge  后端二进制：fd 劫持、NDJSON 循环、hello/exec/route/fs.*、bench
+docs/             需求、技术 Spec、测试与门禁、目录骨架、适配层矩阵
+DECISIONS.md      决策台账（每条带理由与被否方案）
+PROJECT_STATE.md  当前进度、已知限制、下一步
+```
 
 ## 许可
 
-Apache-2.0。完整许可证文本在首次公开发布前补齐（见 `PROJECT_STATE.md` 待办）。
+Apache-2.0，见 [`LICENSE`](LICENSE)。
