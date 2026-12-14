@@ -16,6 +16,9 @@ pub enum NetChoice {
     Shared,
 }
 
+/// 测试用  需要 （与  同一个原因：失败时要能打印
+/// "我实际拿到的是什么"）。
+#[derive(Debug)]
 pub enum Args {
     Version,
     Help,
