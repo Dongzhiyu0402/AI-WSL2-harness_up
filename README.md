@@ -53,10 +53,10 @@
 
 ```powershell
 # 构建（在发行版里，不要在 Windows 侧）
-wsl -d Ubuntu-24.04 -- bash -lc "cd <本仓库路径> && cargo build --release -p wslbridge"
+wsl -d Ubuntu-24.04 -- bash -lc "cd /path/to/AI-WHU && cargo build --release -p wslbridge"
 
 # 全部测试
-wsl -d Ubuntu-24.04 -- bash -lc "cd <本仓库路径> && cargo test --workspace"
+wsl -d Ubuntu-24.04 -- bash -lc "cd /path/to/AI-WHU && cargo test --workspace"
 ```
 
 协议是 stdio 上的 NDJSON（fd 1 只走帧，日志走 fd 2）。一次调用：
@@ -83,7 +83,7 @@ Steady-state 基准：
 ## 挂载与安全边界
 
 - **默认只挂 `cwd`。** 工具链装在 `$HOME` 时沙箱内看不见——这是刻意的。要用 `exec.mounts` **显式**挂载：
-  `{"src":"/home/<u>/.cargo","mode":"rw"}`。默认 `ro`，写权限要显式要。
+  `{"src":"/home/USER/.cargo","mode":"rw"}`。默认 `ro`，写权限要显式要。
 - 三条校验：`src` 必须过 allowlist；`dst` 只许落在 `$HOME` 之下（否则 `dst:/etc/ssl` 能伪造系统文件）；`dst` 禁 `..` 与 `/`。
 - **本工具不判断被执行内容本身是否安全**；沙箱限制它能碰到什么，不审查它做了什么。
 - 默认 `net=isolated`（无网络接口）；装依赖必须显式 `--net shared`，此时数据可外发，后端会写 `net_shared` 审计日志。
