@@ -33,7 +33,7 @@ pub fn handle(app: &App, params: &Value) -> Result<Value, Box<ErrorData>> {
     let mounts = crate::mounts::mount_plan(
         &app.allow,
         app.allow.home(),
-        p.mounts.as_deref().unwrap_or(&[]),
+        parsed.mounts.as_deref().unwrap_or(&[]),
     )?;
 
     let req = ExecRequest {
