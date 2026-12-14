@@ -41,7 +41,10 @@ echo "binary = $BIN"
 echo "proj   = $PROJ"
 echo "cargo  = $CARGO_BIN"
 echo "cargo --version: $("$CARGO_BIN" --version 2>&1)"
-echo "registry 现有缓存: $(ls "$HOME/.cargo/registry/cache" 2>/dev/null | wc -l) 个 crate 文件"
+# 数 `*.crate` 文件，不是数目录：`registry/cache` 下面是一层 index 目录，
+# 直接 `ls | wc -l` 永远得到 1，会让人以为"缓存没变"（我第一次就是这么写错的）。
+crate_count() { find "$HOME/.cargo/registry/cache" -name '*.crate' 2>/dev/null | wc -l; }
+echo "registry 现有 .crate 文件: $(crate_count)"
 
 line "A 不给 mounts：cargo 在沙箱内应不可见"
 A="$(send "--net shared" "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"exec\",\"params\":{\"argv\":[\"$CARGO_BIN\",\"fetch\"],\"cwd\":\"$PROJ\"}}")"
@@ -53,7 +56,7 @@ printf '%s\n' "$B"
 
 line "C 副作用：Cargo.lock 与 registry 缓存是否真的产生"
 if [ -f "$PROJ/Cargo.lock" ]; then echo "Cargo.lock: 存在（$(wc -c < "$PROJ/Cargo.lock") 字节）"; else echo "Cargo.lock: 缺失"; fi
-echo "registry 缓存现有: $(ls "$HOME/.cargo/registry/cache" 2>/dev/null | wc -l) 个 crate 文件（与上面比较）"
+echo "registry 现有 .crate 文件: $(crate_count)（应比上面多 1）"
 
 line "判定"
 verdict() { printf '  %-40s %s\n' "$1" "$2"; }

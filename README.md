@@ -122,6 +122,7 @@ powershell -ExecutionPolicy Bypass -File scripts/setup/02-m0-baseline.ps1
   **实测**：`--net shared` 下 `getent hosts example.com` 返回地址，`/etc/resolv.conf` 在沙箱内 200 字节可读。
   **代价（实测，不是估算）**：每次 exec 多 18 个 mount，**p50 从 2.507ms → 3.918ms（+1.411ms，每项约 78µs）**。判据仍全过（余量 6.4 倍），但这个数字必须按新的报，不能继续引用 2.5ms。清单漏项会让某个工具以奇怪方式失败，所以每条都写了用途。
 - **K17 已实现（优化项）**：`--net shared` 可用（`--share-net`），默认仍是 `isolated`。收紧后的表述：**默认可执行但不能联网；要装依赖必须显式 `--net shared`**。
+- **"能装依赖"已实测（2026-12-14）**：`--net shared` + `exec.mounts=[~/.cargo rw, ~/.rustup rw]` 下，沙箱内 `cargo fetch` 退出 0、拉下 `libc v0.2.169`、写出 `Cargo.lock`；同一命令不给 `mounts` 则 `cargo` 不可见（execvp ENOENT）。**挂载是唯一使能因素**，不是"默认就能"。
 - 已知残留风险（详见 `docs/04` §4.7）：默认允许 `$HOME` 读写（否则第一天不可用），未列入 deny 的凭据仍可读；MVP 不上 seccomp，挡不住定向 syscall 逃逸。多租户共享后端前必须改配置。
 
 ## 许可
